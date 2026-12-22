@@ -1,0 +1,134 @@
+#!/usr/bin/env bash
+#
+# Removes intermediate Cargo build artifacts (debug builds, build/deps/incremental/
+# .fingerprint caches, .d/.dSYM files, DockTilePlugin staging) while preserving final
+# release deliverables (bundle/*.app, bundle/*.dmg, and top-level release binaries).
+#
+# Usage:
+#   ./script/clean_build_intermediates [OPTIONS]
+#
+# Options:
+#   -n, --dry-run            Show what would be removed without deleting anything
+#       --keep-debug         Keep target/debug (clean only release intermediates)
+#       --drop-raw-binaries  Also remove unbundled top-level warp-oss / warp-tui-oss binaries
+#   -h, --help               Show this help message
+
+set -euo pipefail
+
+DRY_RUN=false
+KEEP_DEBUG=false
+DROP_RAW_BINARIES=false
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    -n|--dry-run)
+      DRY_RUN=true
+      shift
+      ;;
+    --keep-debug)
+      KEEP_DEBUG=true
+      shift
+      ;;
+    --drop-raw-binaries)
+      DROP_RAW_BINARIES=true
+      shift
+      ;;
+    -h|--help)
+      sed -n '3,14p' "${BASH_SOURCE[0]}" | sed -E 's/^# ?//'
+      exit 0
+      ;;
+    *)
+      echo "Unknown option: $1" >&2
+      echo "Run '$0 --help' for usage." >&2
+      exit 1
+      ;;
+  esac
+done
+
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+TARGET_DIR="${CARGO_TARGET_DIR:-$REPO_ROOT/target}"
+
+if [[ ! -d "$TARGET_DIR" ]]; then
+  echo "Target directory not found: $TARGET_DIR (nothing to clean)"
+  exit 0
+fi
+
+TARGETS_TO_REMOVE=()
+
+add_if_exists() {
+  local path="$1"
+  if [[ -e "$path" || -L "$path" ]]; then
+    TARGETS_TO_REMOVE+=("$path")
+  fi
+}
+
+collect_profile_intermediates() {
+  local profile_dir="$1"
+  [[ -d "$profile_dir" ]] || return 0
+
+  for sub in build deps incremental .fingerprint examples; do
+    add_if_exists "$profile_dir/$sub"
+  done
+  add_if_exists "$profile_dir/WarpDockTilePlugin.docktileplugin"
+
+  shopt -s nullglob
+  for f in "$profile_dir"/*.d "$profile_dir"/*.dSYM; do
+    add_if_exists "$f"
+  done
+  if [[ "$DROP_RAW_BINARIES" == true ]]; then
+    for bin in "$profile_dir"/warp-oss "$profile_dir"/warp-tui-oss; do
+      add_if_exists "$bin"
+    done
+  fi
+  shopt -u nullglob
+}
+
+collect_root() {
+  local root="$1"
+  [[ -d "$root" ]] || return 0
+
+  if [[ "$KEEP_DEBUG" != true ]]; then
+    add_if_exists "$root/debug"
+  fi
+
+  for profile in release release-lto rlto release-cli rcli release-tui; do
+    collect_profile_intermediates "$root/$profile"
+  done
+}
+
+collect_root "$TARGET_DIR"
+add_if_exists "$TARGET_DIR/tmp"
+
+# Also cover explicit --target <triple> subdirectories (e.g. aarch64-apple-darwin).
+shopt -s nullglob
+for triple_dir in "$TARGET_DIR"/*-apple-darwin "$TARGET_DIR"/*-unknown-linux-* "$TARGET_DIR"/*-pc-windows-*; do
+  collect_root "$triple_dir"
+done
+shopt -u nullglob
+
+if [[ ${#TARGETS_TO_REMOVE[@]} -eq 0 ]]; then
+  echo "No intermediate build artifacts found under $TARGET_DIR."
+  exit 0
+fi
+
+BEFORE_SIZE="$(du -sh "$TARGET_DIR" | awk '{print $1}')"
+echo "Target dir: $TARGET_DIR (current size: $BEFORE_SIZE)"
+echo "Intermediate paths:"
+for p in "${TARGETS_TO_REMOVE[@]}"; do
+  size="$(du -sh "$p" 2>/dev/null | awk '{print $1}' || echo "0B")"
+  printf "  %-8s %s\n" "$size" "$p"
+done
+
+if [[ "$DRY_RUN" == true ]]; then
+  echo "Dry run complete; nothing was removed."
+  exit 0
+fi
+
+for p in "${TARGETS_TO_REMOVE[@]}"; do
+  rm -rf "$p"
+done
+
+AFTER_SIZE="$(du -sh "$TARGET_DIR" | awk '{print $1}')"
+AVAIL_DISK="$(df -h "$TARGET_DIR" | awk 'NR==2 {print $4}')"
+echo "Cleanup complete: $TARGET_DIR $BEFORE_SIZE -> $AFTER_SIZE (disk available: $AVAIL_DISK)"
+
