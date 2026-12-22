@@ -5,7 +5,7 @@ use warp_util::host_id::HostId;
 
 use super::{
     api_keys_with_warp_credit_fallback_setting, get_supported_cli_agent_tools, get_supported_tools,
-    supports_orchestration_v2,
+    get_supported_tools_for_mode, supports_orchestration_v2,
 };
 use crate::ai::agent::api::RequestParams;
 use crate::ai::blocklist::SessionContext;
@@ -49,6 +49,7 @@ fn request_params_with_ask_user_question_enabled(ask_user_question_enabled: bool
         supported_tools_override: None,
         parent_agent_id: None,
         agent_name: None,
+        local_llm_credentials: None,
         #[cfg(not(target_family = "wasm"))]
         native_first_turn_send: None,
     }
@@ -251,4 +252,19 @@ fn supported_tools_gate_narration_behind_feature_flag_and_cloud_run() {
         assert!(local_tools.contains(&api::ToolType::StartRecording));
         assert!(!local_tools.contains(&api::ToolType::Narrate));
     }
+}
+
+#[test]
+fn local_only_supported_tools_exclude_cloud_only_tools() {
+    let _artifact = FeatureFlag::ArtifactCommand.override_enabled(true);
+    let mut params = request_params_with_ask_user_question_enabled(false);
+    params.orchestration_enabled = true;
+    let tools = get_supported_tools_for_mode(&params, true);
+    assert!(tools.contains(&api::ToolType::ReadFiles));
+    assert!(tools.contains(&api::ToolType::ApplyFileDiffs));
+    assert!(!tools.contains(&api::ToolType::SearchCodebase));
+    assert!(!tools.contains(&api::ToolType::UploadFileArtifact));
+    assert!(!tools.contains(&api::ToolType::RunAgents));
+    assert!(!tools.contains(&api::ToolType::SendMessageToAgent));
+    assert!(!tools.contains(&api::ToolType::WaitForEvents));
 }

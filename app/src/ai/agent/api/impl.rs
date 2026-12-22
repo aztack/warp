@@ -3,6 +3,7 @@ use std::sync::Arc;
 
 use ai::agent::convert::ConvertToAPITypeError;
 use futures_util::StreamExt;
+use warp_core::channel::ChannelState;
 use warp_features::FeatureFlag;
 use warp_multi_agent_api as api;
 
@@ -157,6 +158,52 @@ pub async fn generate_multi_agent_output(
     #[cfg(target_family = "wasm")]
     let on_dispatch = None::<fn()>;
 
+    if ChannelState::is_local_only() {
+        if let Some(dispatch) = on_dispatch {
+            dispatch();
+        }
+        let (keys, endpoints) = params.local_llm_credentials.unwrap_or_default();
+        let requested_model_id = request
+            .settings
+            .as_ref()
+            .and_then(|s| s.model_config.as_ref())
+            .map(|m| m.base.as_str())
+            .unwrap_or_default();
+        let routers = request
+            .settings
+            .as_ref()
+            .and_then(|s| s.custom_model_routers.as_ref());
+        let latest_prompt = local_llm::translate_in::extract_latest_user_prompt(&request);
+        let local_stream = match local_llm::target::resolve_target(
+            requested_model_id,
+            &keys,
+            &endpoints,
+            params.context_window_limit,
+            routers,
+            &latest_prompt,
+        ) {
+            Ok(target) => local_llm::generate_multi_agent_output(&request, target).await,
+            Err(err) => Err(err),
+        };
+        return match local_stream {
+            Ok(stream) => {
+                let output_stream = stream
+                    .map(|res| {
+                        res.map_err(|err| Arc::new(AIApiError::Other(anyhow::Error::new(err))))
+                    })
+                    .take_until(cancellation_rx);
+                Ok(Box::pin(output_stream))
+            }
+            Err(err) => {
+                let (tx, rx) = async_channel::unbounded();
+                let _ = tx
+                    .send(Err(Arc::new(AIApiError::Other(anyhow::Error::new(err)))))
+                    .await;
+                Ok(Box::pin(rx))
+            }
+        };
+    }
+
     let response_stream =
         warp_multi_agent_client::generate_multi_agent_output_with_dispatch_observer(
             server_api.as_ref(),
@@ -233,6 +280,10 @@ fn supports_orchestration_v2(orchestration_enabled: bool) -> bool {
 }
 
 fn get_supported_tools(params: &RequestParams) -> Vec<api::ToolType> {
+    get_supported_tools_for_mode(params, ChannelState::is_local_only())
+}
+
+fn get_supported_tools_for_mode(params: &RequestParams, local_only: bool) -> Vec<api::ToolType> {
     let mut supported_tools = vec![
         api::ToolType::Grep,
         api::ToolType::FileGlob,
@@ -258,13 +309,12 @@ fn get_supported_tools(params: &RequestParams) -> Vec<api::ToolType> {
 
     match params.session_context.session_type() {
         None | Some(SessionType::Local) => {
-            supported_tools.extend(&[
-                api::ToolType::ReadFiles,
-                api::ToolType::ApplyFileDiffs,
-                api::ToolType::SearchCodebase,
-            ]);
+            supported_tools.extend(&[api::ToolType::ReadFiles, api::ToolType::ApplyFileDiffs]);
+            if !local_only {
+                supported_tools.push(api::ToolType::SearchCodebase);
+            }
 
-            if FeatureFlag::ArtifactCommand.is_enabled() {
+            if !local_only && FeatureFlag::ArtifactCommand.is_enabled() {
                 supported_tools.push(api::ToolType::UploadFileArtifact);
             }
         }
@@ -274,7 +324,7 @@ fn get_supported_tools(params: &RequestParams) -> Vec<api::ToolType> {
             // after a successful connection handshake, so its presence is a
             // sufficient proxy for client availability.
             supported_tools.extend(&[api::ToolType::ReadFiles, api::ToolType::ApplyFileDiffs]);
-            if FeatureFlag::RemoteCodebaseIndexing.is_enabled() {
+            if !local_only && FeatureFlag::RemoteCodebaseIndexing.is_enabled() {
                 supported_tools.push(api::ToolType::SearchCodebase);
             }
         }
@@ -303,7 +353,7 @@ fn get_supported_tools(params: &RequestParams) -> Vec<api::ToolType> {
         supported_tools.push(api::ToolType::ReadSkill);
     }
 
-    if params.orchestration_enabled {
+    if !local_only && params.orchestration_enabled {
         supported_tools.extend([api::ToolType::RunAgents, api::ToolType::SendMessageToAgent]);
         // Declare client-handled wait_for_events so the server doesn't
         // fall back to the legacy server-handled form.
@@ -318,6 +368,7 @@ fn get_supported_tools(params: &RequestParams) -> Vec<api::ToolType> {
 }
 
 fn get_supported_cli_agent_tools(params: &RequestParams) -> Vec<api::ToolType> {
+    let local_only = ChannelState::is_local_only();
     let mut supported_cli_agent_tools = vec![
         api::ToolType::WriteToLongRunningShellCommand,
         api::ToolType::ReadShellCommandOutput,
@@ -332,12 +383,14 @@ fn get_supported_cli_agent_tools(params: &RequestParams) -> Vec<api::ToolType> {
 
     match params.session_context.session_type() {
         None | Some(SessionType::Local) => {
-            supported_cli_agent_tools
-                .extend(&[api::ToolType::ReadFiles, api::ToolType::SearchCodebase]);
+            supported_cli_agent_tools.push(api::ToolType::ReadFiles);
+            if !local_only {
+                supported_cli_agent_tools.push(api::ToolType::SearchCodebase);
+            }
         }
         Some(SessionType::WarpifiedRemote { host_id: Some(_) }) => {
             supported_cli_agent_tools.push(api::ToolType::ReadFiles);
-            if FeatureFlag::RemoteCodebaseIndexing.is_enabled() {
+            if !local_only && FeatureFlag::RemoteCodebaseIndexing.is_enabled() {
                 supported_cli_agent_tools.push(api::ToolType::SearchCodebase);
             }
         }

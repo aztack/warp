@@ -7,6 +7,7 @@ use ai::paths::host_native_absolute_path;
 use ai_types::AIConversationId;
 use chrono::{DateTime, Utc};
 use parking_lot::FairMutex;
+use warp_core::channel::ChannelState;
 use warp_features::FeatureFlag;
 use warp_server_auth::auth_state::AuthStateProvider;
 use warpui::r#async::SpawnedFutureHandle;
@@ -179,6 +180,9 @@ impl PassiveSuggestionsModel {
         supported_tools: Vec<warp_multi_agent_api::ToolType>,
         ctx: &mut ModelContext<Self>,
     ) {
+        if ChannelState::is_local_only() {
+            return;
+        }
         // Capture before the call — `Some` means there's a real conversation
         // the user can continue in; `None` means ephemeral.
         let continuable_conversation_id = followup_conversation_id;
