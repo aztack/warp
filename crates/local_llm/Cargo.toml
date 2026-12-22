@@ -1,0 +1,29 @@
+[package]
+name = "local_llm"
+version = "0.1.0"
+edition = "2024"
+authors.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+ai.workspace = true
+anyhow.workspace = true
+async-compat.workspace = true
+async-stream.workspace = true
+base64.workspace = true
+bytes.workspace = true
+futures.workspace = true
+log.workspace = true
+prost-types.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+url.workspace = true
+uuid.workspace = true
+warp_multi_agent_api.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt"] }
+
