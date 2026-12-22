@@ -47,6 +47,7 @@ use warp_cli::share::ShareRequest;
 use warp_cli::skill::SkillSpec;
 use warp_cli::task::{MessageCommand, TaskCommand};
 use warp_cli::{CliCommand, GlobalOptions, OZ_HARNESS_ENV};
+use warp_core::channel::ChannelState;
 use warp_errors::{report_error, report_if_error};
 use warp_features::FeatureFlag;
 use warp_graphql::object_permissions::OwnerType;
@@ -333,7 +334,10 @@ fn run_agent(
             if args.skill.is_some() && !FeatureFlag::OzPlatformSkills.is_enabled() {
                 return Err(anyhow::anyhow!("unexpected argument '--skill' found"));
             }
-            if args.harness != Harness::Oz && !FeatureFlag::AgentHarness.is_enabled() {
+            if args.harness != Harness::Oz
+                && !FeatureFlag::AgentHarness.is_enabled()
+                && !ChannelState::is_local_only()
+            {
                 return Err(anyhow::anyhow!("unexpected argument '--harness' found"));
             }
             if args.harness == Harness::OpenCode {
@@ -341,7 +345,10 @@ fn run_agent(
                     "The opencode harness is only supported for local child agent launches."
                 ));
             }
-            if args.harness_transport.is_some() && !FeatureFlag::AcpHarness.is_enabled() {
+            if args.harness_transport.is_some()
+                && !FeatureFlag::AcpHarness.is_enabled()
+                && !ChannelState::is_local_only()
+            {
                 return Err(anyhow::anyhow!(
                     "unexpected argument '--harness-transport' found"
                 ));
@@ -969,40 +976,46 @@ impl AgentDriverRunner {
             let execution_config = execution_data.as_ref().map(|data| &data.config);
             let has_execution_config = execution_config.is_some();
 
-            // Ensure we've synced team state before starting the driver.
-            setup_events
-                .record_result(
-                    SetupStep::TeamMetadataRefresh,
-                    Self::refresh_team_metadata(&foreground, args.task_id.is_some()),
-                )
-                .await?;
-            let agent_driver_team_scope = if let Some(config) = execution_config {
-                Some(execution_config::team_scope(config.team_id.as_ref())
-                    .map_err(AgentDriverError::ConfigBuildFailed)?)
+            let agent_driver_team_scope = if ChannelState::is_local_only() {
+                None
             } else {
-                let args_for_team_scope = args.clone();
-                foreground
-                    .spawn(move |_, ctx| resolve_agent_driver_team_scope(&args_for_team_scope, ctx))
-                    .await?
-                    .map_err(AgentDriverError::ConfigBuildFailed)?
+                // Ensure we've synced team state before starting the driver.
+                setup_events
+                    .record_result(
+                        SetupStep::TeamMetadataRefresh,
+                        Self::refresh_team_metadata(&foreground, args.task_id.is_some()),
+                    )
+                    .await?;
+                if let Some(config) = execution_config {
+                    Some(execution_config::team_scope(config.team_id.as_ref())
+                        .map_err(AgentDriverError::ConfigBuildFailed)?)
+                } else {
+                    let args_for_team_scope = args.clone();
+                    foreground
+                        .spawn(move |_, ctx| resolve_agent_driver_team_scope(&args_for_team_scope, ctx))
+                        .await?
+                        .map_err(AgentDriverError::ConfigBuildFailed)?
+                }
             };
 
             // Wait for Warp Drive to sync before building the task config, since
             // prompt resolution (SavedPrompt -> workflow lookup) and environment
             // resolution (CloudAmbientAgentEnvironment lookup) depend on it.
-            setup_events
-                .record_result(SetupStep::WarpDriveSync, async {
-                    if foreground
-                        .spawn(|_, ctx| common::refresh_warp_drive(ctx))
-                        .await?
-                        .await
-                        .is_err()
-                    {
-                        return Err(AgentDriverError::WarpDriveSyncFailed);
-                    }
-                    Ok(())
-                })
-                .await?;
+            if !ChannelState::is_local_only() {
+                setup_events
+                    .record_result(SetupStep::WarpDriveSync, async {
+                        if foreground
+                            .spawn(|_, ctx| common::refresh_warp_drive(ctx))
+                            .await?
+                            .await
+                            .is_err()
+                        {
+                            return Err(AgentDriverError::WarpDriveSyncFailed);
+                        }
+                        Ok(())
+                    })
+                    .await?;
+            }
 
             // Pull relevant variables out of args before moving it into the closure.
             let share_requests = match execution_config {
@@ -2312,7 +2325,7 @@ fn command_authentication(
 fn command_requires_auth(command: &CliCommand) -> bool {
     match command {
         CliCommand::Agent(agent_cmd) => match agent_cmd {
-            AgentCommand::Run { .. } => true,
+            AgentCommand::Run { .. } => !ChannelState::is_local_only(),
             AgentCommand::RunCloud { .. } => true,
             AgentCommand::RunCloudStandby { .. } => true,
             AgentCommand::Profile(sub) => match sub {

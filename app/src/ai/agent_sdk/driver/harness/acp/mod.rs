@@ -822,6 +822,9 @@ impl AcpHarnessRunner {
         server_id: &ServerConversationToken,
         is_final: bool,
     ) -> Result<UploadedTranscriptUsage> {
+        if ChannelState::is_local_only() {
+            return Ok(UploadedTranscriptUsage::empty());
+        }
         let Some(cli) = &self.cli_session else {
             return Ok(UploadedTranscriptUsage::empty());
         };
@@ -895,20 +898,24 @@ impl AcpHarnessRunner {
             None => {}
         }
 
-        let server_id = setup_events
-            .record_result(SetupStep::ThirdPartyHarnessExternalConversation, async {
-                self.client
-                    .create_external_conversation(MAA_FORMAT, self.harness)
-                    .await
-                    .map_err(|error| {
-                        report_error!(&error);
-                        self.setup_failed(
-                            HarnessSetupStage::ExternalConversation,
-                            format!("{error:#}"),
-                        )
-                    })
-            })
-            .await?;
+        let server_id = if ChannelState::is_local_only() {
+            ServerConversationToken::new(format!("local-acp-{}", Uuid::new_v4()))
+        } else {
+            setup_events
+                .record_result(SetupStep::ThirdPartyHarnessExternalConversation, async {
+                    self.client
+                        .create_external_conversation(MAA_FORMAT, self.harness)
+                        .await
+                        .map_err(|error| {
+                            report_error!(&error);
+                            self.setup_failed(
+                                HarnessSetupStage::ExternalConversation,
+                                format!("{error:#}"),
+                            )
+                        })
+                })
+                .await?
+        };
         log::info!("Created ACP conversation {server_id}");
         let token = server_id.as_str().to_owned();
         foreground
@@ -1381,6 +1388,9 @@ impl HarnessRunner for AcpHarnessRunner {
         save_point: SavePoint,
         foreground: &ModelSpawner<AgentDriver>,
     ) -> PersistenceOutcome {
+        if ChannelState::is_local_only() {
+            return PersistenceOutcome::skipped();
+        }
         let Some(conversation) = self.conversation.get().cloned() else {
             return match save_point {
                 SavePoint::Final => PersistenceOutcome::failed(anyhow!(

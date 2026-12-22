@@ -1,4 +1,5 @@
 use warp_cli::agent::Harness;
+use warp_core::channel::ChannelState;
 use warp_features::FeatureFlag;
 #[cfg(not(target_family = "wasm"))]
 use warp_util::path::resolve_executable;
@@ -46,7 +47,7 @@ pub(crate) fn local_harness_product_disabled_message(harness: Harness) -> Option
 }
 
 fn local_codex_harness_is_enabled() -> bool {
-    FeatureFlag::LocalClaudeCodexChildHarnesses.is_enabled()
+    FeatureFlag::LocalClaudeCodexChildHarnesses.is_enabled() || ChannelState::is_local_only()
 }
 
 /// Returns whether a local harness is exposed by product policy.

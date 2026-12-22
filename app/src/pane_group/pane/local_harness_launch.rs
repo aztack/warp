@@ -8,6 +8,7 @@ use cloud_object_models::{AgentConfigSnapshot, HarnessConfig, HarnessModelConfig
 use shell_words::quote as shell_quote;
 use uuid::Uuid;
 use warp_cli::agent::{Harness, HarnessTransport};
+use warp_core::channel::ChannelState;
 use warp_terminal::shell::ShellType;
 
 use crate::ai::agent_sdk::driver::AgentDriverError;
@@ -253,22 +254,29 @@ pub(super) async fn prepare_local_harness_child_launch(
         }
     };
 
-    let task_id = ai_client
-        .create_agent_task(
-            prompt.clone(),
-            None,
-            parent_run_id.clone(),
-            local_child_task_config(harness, agent_name),
-            metadata,
-            team_scope,
-        )
-        .await
-        .map_err(|error| {
-            format!(
-                "Failed to create local {} child task: {error}",
-                harness.display_name()
+    let task_id = if ChannelState::is_local_only() {
+        Uuid::new_v4()
+            .to_string()
+            .parse::<AmbientAgentTaskId>()
+            .expect("v4 UUID is non-nil")
+    } else {
+        ai_client
+            .create_agent_task(
+                prompt.clone(),
+                None,
+                parent_run_id.clone(),
+                local_child_task_config(harness, agent_name),
+                metadata,
+                team_scope,
             )
-        })?;
+            .await
+            .map_err(|error| {
+                format!(
+                    "Failed to create local {} child task: {error}",
+                    harness.display_name()
+                )
+            })?
+    };
 
     let mut env_vars = task_env_vars(Some(&task_id), parent_run_id.as_deref(), harness);
     if harness == Harness::Claude {

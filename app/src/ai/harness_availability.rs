@@ -5,6 +5,7 @@ use cloud_objects::ids::ServerId;
 use instant::Instant;
 use serde::{Deserialize, Serialize};
 use warp_cli::agent::Harness;
+use warp_core::channel::ChannelState;
 use warp_core::user_preferences::GetUserPreferences;
 use warp_errors::report_error;
 use warp_features::FeatureFlag;
@@ -74,6 +75,30 @@ fn default_harnesses() -> Vec<HarnessAvailability> {
     }]
 }
 
+fn local_installed_harnesses() -> Vec<HarnessAvailability> {
+    let mut harnesses = default_harnesses();
+    #[cfg(not(target_family = "wasm"))]
+    {
+        let candidates = [
+            (Harness::Claude, "claude"),
+            (Harness::Codex, "codex"),
+            (Harness::Gemini, "gemini"),
+            (Harness::OpenCode, "opencode"),
+            (Harness::Pi, "pi"),
+        ];
+        for (harness, binary) in candidates {
+            if warp_util::path::resolve_executable(binary).is_some() {
+                harnesses.push(HarnessAvailability {
+                    harness,
+                    display_name: harness_display::display_name(harness).to_string(),
+                    enabled: true,
+                    available_models: vec![],
+                });
+            }
+        }
+    }
+    harnesses
+}
 #[derive(Debug, Clone)]
 pub enum AuthSecretFetchState {
     NotFetched,
@@ -133,7 +158,11 @@ pub struct HarnessAvailabilityModel {
 
 impl HarnessAvailabilityModel {
     pub fn new(ctx: &mut ModelContext<Self>) -> Self {
-        let harnesses = get_cached(ctx).unwrap_or_else(default_harnesses);
+        let harnesses = if ChannelState::is_local_only() {
+            local_installed_harnesses()
+        } else {
+            get_cached(ctx).unwrap_or_else(default_harnesses)
+        };
 
         ctx.subscribe_to_model(&NetworkStatus::handle(ctx), |me, _, event, ctx| {
             if let NetworkStatusEvent::NetworkStatusChanged {
@@ -181,7 +210,8 @@ impl HarnessAvailabilityModel {
 
     /// Whether the harness selector should be shown (>1 known harness, including disabled).
     pub fn should_show_harness_selector(&self) -> bool {
-        FeatureFlag::AgentHarness.is_enabled() && self.harnesses.len() > 1
+        (FeatureFlag::AgentHarness.is_enabled() || ChannelState::is_local_only())
+            && self.harnesses.len() > 1
     }
 
     /// Whether any harness is available at all (at least one enabled).
@@ -238,6 +268,9 @@ impl HarnessAvailabilityModel {
         harness: Harness,
         ctx: &mut ModelContext<Self>,
     ) {
+        if ChannelState::is_local_only() {
+            return;
+        }
         let Some(agent_harness) = harness_to_graphql_harness(harness) else {
             return;
         };
@@ -436,6 +469,9 @@ impl HarnessAvailabilityModel {
         }
     }
     pub fn refresh(&self, ctx: &mut ModelContext<Self>) {
+        if ChannelState::is_local_only() {
+            return;
+        }
         // The endpoint queries `user`, which requires auth.
         if !AuthStateProvider::as_ref(ctx).get().is_logged_in() {
             return;
