@@ -6,6 +6,7 @@ use async_trait::async_trait;
 use itertools::Itertools;
 use ordered_float::OrderedFloat;
 use serde_json::json;
+use warp_core::channel::ChannelState;
 use warp_core::ui::appearance::Appearance;
 use warp_core::ui::builder;
 use warp_core::ui::color::ContrastingColor;
@@ -24,7 +25,7 @@ use warpui::{AppContext, Element, SingletonEntity};
 use warpui_core::r#async::BoxFuture;
 
 use super::workflows::{WorkflowIdentity, WorkflowSearchItem};
-use crate::ai::AIRequestUsageModel;
+use crate::ai::{AIRequestUsageModel, local_completion};
 use crate::ai_assistant::{AI_ASSISTANT_LOGO_COLOR, GenerateCommandsFromNaturalLanguageError};
 use crate::search::command_search::searcher::CommandSearchItemAction;
 use crate::search::workflows::fuzzy_match::FuzzyMatchWorkflowResult;
@@ -188,16 +189,32 @@ impl AsyncDataSource for WarpAIDataSource {
     fn run_query(
         &self,
         query: &Query,
-        _app: &AppContext,
+        app: &AppContext,
     ) -> BoxFuture<'static, Result<Vec<QueryResult<Self::Action>>, DataSourceRunErrorWrapper>> {
         let query_text = query.text.clone();
         let ai_execution_context = self.ai_execution_context.clone();
         let ai_client = self.ai_client.clone();
+        let local_target = ChannelState::is_local_only()
+            .then(|| local_completion::resolve_active_local_target(app, &query_text));
 
         Box::pin(async move {
-            let res = ai_client
-                .generate_commands_from_natural_language(query_text, ai_execution_context)
-                .await;
+            let res = if let Some(target_res) = local_target {
+                match target_res {
+                    Ok(target) => {
+                        local_completion::complete_commands_from_natural_language(
+                            target,
+                            query_text,
+                            ai_execution_context,
+                        )
+                        .await
+                    }
+                    Err(_) => Err(GenerateCommandsFromNaturalLanguageError::AiProviderError),
+                }
+            } else {
+                ai_client
+                    .generate_commands_from_natural_language(query_text, ai_execution_context)
+                    .await
+            };
 
             match res {
                 Ok(ai_commands) => {
@@ -228,6 +245,9 @@ impl AsyncDataSource for WarpAIDataSource {
     }
 
     fn on_query_finished(&self, app: &mut AppContext) {
+        if ChannelState::is_local_only() {
+            return;
+        }
         AIRequestUsageModel::handle(app).update(app, |request_usage_model, ctx| {
             request_usage_model.refresh_request_usage_async(ctx);
         });

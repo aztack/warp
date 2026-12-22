@@ -15,6 +15,7 @@ use warp_completer::completer::{
 use warp_completer::meta::Spanned;
 use warp_completer::parsers::ParsedExpression;
 use warp_completer::parsers::hir::{Command, Expression, FlagType};
+use warp_core::channel::ChannelState;
 #[cfg(feature = "local_fs")]
 use warp_core::command::ExitCode;
 use warp_features::FeatureFlag;
@@ -469,6 +470,19 @@ impl NextCommandModel {
 
                     // For zero-state next command suggestions, return the result immediately.
                     let Some(prefix) = prefix else {
+                        if ChannelState::is_local_only() {
+                            return (
+                                Ok(GenerateAIInputSuggestionsResponseV2 {
+                                    commands: vec![],
+                                    ai_queries: vec![],
+                                    most_likely_action: String::new(),
+                                }),
+                                request,
+                                false,
+                                false,
+                                next_command_context,
+                            );
+                        }
                         return (
                             server_api
                                 .generate_ai_input_suggestions(&request, team_scope)
@@ -546,6 +560,19 @@ impl NextCommandModel {
                     };
 
                     // Only if we have no commands from history and no completions, use the LLM to generate a partial suggestion.
+                    if ChannelState::is_local_only() {
+                        return (
+                            Ok(GenerateAIInputSuggestionsResponseV2 {
+                                commands: vec![],
+                                ai_queries: vec![],
+                                most_likely_action: String::new(),
+                            }),
+                            request,
+                            false,
+                            false,
+                            next_command_context,
+                        );
+                    }
                     let response = server_api
                         .generate_ai_input_suggestions(&request, team_scope)
                         .await;
@@ -581,6 +608,9 @@ impl NextCommandModel {
         }
         match result {
             Ok(response) => {
+                if response.most_likely_action.is_empty() {
+                    return;
+                }
                 if let Some(prefix) = &request.prefix {
                     if !response.most_likely_action.starts_with(prefix) {
                         // This is not expected to happen because the server applies its own filtering,

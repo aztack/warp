@@ -15,10 +15,35 @@
 
 use std::path::Path;
 
+use local_llm::target::ResolvedLlmTarget;
+
 use crate::ai::generate_code_review_content::api::{GenerateCodeReviewContentRequest, OutputType};
+use crate::ai::local_completion;
 use crate::code_review::diff_state::CommitChainMode;
 use crate::server::server_api::ai::AIClient;
 use crate::util::git::{self, Commit, PrInfo, get_branch_commit_messages, get_diff_for_pr};
+
+pub(crate) enum CodeReviewAiSource<'a> {
+    Cloud(&'a dyn AIClient),
+    Local(ResolvedLlmTarget),
+}
+
+async fn generate_code_review_content(
+    source: &CodeReviewAiSource<'_>,
+    request: GenerateCodeReviewContentRequest,
+) -> anyhow::Result<String> {
+    match source {
+        CodeReviewAiSource::Cloud(client) => {
+            Ok(client.generate_code_review_content(request).await?.content)
+        }
+        CodeReviewAiSource::Local(target) => Ok(local_completion::complete_code_review_content(
+            target.clone(),
+            request,
+        )
+        .await?
+        .content),
+    }
+}
 
 /// Runs the commit chain — always commits, then optionally pushes, then
 /// optionally creates a PR per `mode` — and returns the post-chain delta
@@ -36,6 +61,27 @@ pub async fn run_commit_chain(
     ai_client: Option<&dyn AIClient>,
     path_env: Option<&str>,
 ) -> anyhow::Result<(Vec<Commit>, Option<String>, Option<PrInfo>)> {
+    run_commit_chain_with_source(
+        repo_path,
+        mode,
+        message,
+        include_unstaged,
+        branch,
+        ai_client.map(CodeReviewAiSource::Cloud),
+        path_env,
+    )
+    .await
+}
+
+pub(crate) async fn run_commit_chain_with_source(
+    repo_path: &Path,
+    mode: CommitChainMode,
+    message: &str,
+    include_unstaged: bool,
+    branch: &str,
+    ai_source: Option<CodeReviewAiSource<'_>>,
+    path_env: Option<&str>,
+) -> anyhow::Result<(Vec<Commit>, Option<String>, Option<PrInfo>)> {
     git::run_commit(repo_path, message, include_unstaged, path_env).await?;
     let pr_info = match mode {
         CommitChainMode::CommitOnly => None,
@@ -45,7 +91,7 @@ pub async fn run_commit_chain(
         }
         CommitChainMode::CommitAndCreatePr => {
             git::run_push(repo_path, branch, path_env).await?;
-            Some(create_pr(repo_path, branch, ai_client, path_env).await?)
+            Some(create_pr_with_source(repo_path, branch, ai_source, path_env).await?)
         }
     };
     let (commits, upstream_ref) = git::compute_unpushed_state(repo_path).await;
@@ -72,8 +118,23 @@ pub async fn create_pr(
     ai_client: Option<&dyn AIClient>,
     path_env: Option<&str>,
 ) -> anyhow::Result<PrInfo> {
-    match ai_client {
-        Some(ai) => create_pr_with_ai_content(repo_path, branch, ai, path_env).await,
+    create_pr_with_source(
+        repo_path,
+        branch,
+        ai_client.map(CodeReviewAiSource::Cloud),
+        path_env,
+    )
+    .await
+}
+
+pub(crate) async fn create_pr_with_source(
+    repo_path: &Path,
+    branch: &str,
+    ai_source: Option<CodeReviewAiSource<'_>>,
+    path_env: Option<&str>,
+) -> anyhow::Result<PrInfo> {
+    match ai_source {
+        Some(ai) => create_pr_with_ai_content(repo_path, branch, &ai, path_env).await,
         None => git::create_pr(repo_path, None, None, path_env).await,
     }
 }
@@ -86,20 +147,36 @@ pub async fn generate_commit_message(
     include_unstaged: bool,
     ai_client: &dyn AIClient,
 ) -> anyhow::Result<String> {
+    generate_commit_message_with_source(
+        repo_path,
+        branch_name,
+        include_unstaged,
+        &CodeReviewAiSource::Cloud(ai_client),
+    )
+    .await
+}
+
+pub(crate) async fn generate_commit_message_with_source(
+    repo_path: &Path,
+    branch_name: &str,
+    include_unstaged: bool,
+    ai_source: &CodeReviewAiSource<'_>,
+) -> anyhow::Result<String> {
     let diff = git::get_diff_for_commit_message(repo_path, include_unstaged).await?;
     // Skip the AI round trip when there's nothing to summarize.
     if diff.trim().is_empty() {
         anyhow::bail!("no changes to generate a commit message from");
     }
-    let generated = ai_client
-        .generate_code_review_content(GenerateCodeReviewContentRequest {
+    let generated = generate_code_review_content(
+        ai_source,
+        GenerateCodeReviewContentRequest {
             output_type: OutputType::CommitMessage,
             diff,
             branch_name: branch_name.to_string(),
             commit_messages: Vec::new(),
-        })
-        .await?
-        .content;
+        },
+    )
+    .await?;
     let trimmed = generated.trim();
     if trimmed.is_empty() {
         anyhow::bail!("AI returned an empty commit message");
@@ -114,7 +191,7 @@ pub async fn generate_commit_message(
 async fn create_pr_with_ai_content(
     repo_path: &Path,
     branch_name: &str,
-    code_review_ai: &dyn AIClient,
+    code_review_ai: &CodeReviewAiSource<'_>,
     path_env: Option<&str>,
 ) -> anyhow::Result<PrInfo> {
     let diff = get_diff_for_pr(repo_path).await?;
@@ -136,19 +213,13 @@ async fn create_pr_with_ai_content(
     };
 
     match futures::try_join!(
-        code_review_ai.generate_code_review_content(title_req),
-        code_review_ai.generate_code_review_content(body_req),
+        generate_code_review_content(code_review_ai, title_req),
+        generate_code_review_content(code_review_ai, body_req),
     ) {
         Ok((title_resp, body_resp))
-            if !title_resp.content.trim().is_empty() && !body_resp.content.trim().is_empty() =>
+            if !title_resp.trim().is_empty() && !body_resp.trim().is_empty() =>
         {
-            git::create_pr(
-                repo_path,
-                Some(&title_resp.content),
-                Some(&body_resp.content),
-                path_env,
-            )
-            .await
+            git::create_pr(repo_path, Some(&title_resp), Some(&body_resp), path_env).await
         }
         Ok(_) => {
             // Empty title/body would make `gh pr create` fail; fall back to --fill.

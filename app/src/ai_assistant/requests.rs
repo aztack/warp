@@ -7,13 +7,14 @@ use anyhow::Result;
 use chrono::{OutOfRangeError, Utc};
 use cloud_objects::ids::ServerId;
 use futures::stream::AbortHandle;
+use warp_core::channel::ChannelState;
 use warp_core::send_telemetry_from_ctx;
 use warp_core::user_preferences::GetUserPreferences as _;
 use warp_server_auth::auth_state::AuthStateProvider;
 use warpui::{AppContext, Entity, ModelContext, SingletonEntity};
 
 use super::utils::{FormattedTranscriptMessage, TranscriptPart, markdown_segments_from_text};
-use crate::ai::{RequestLimitInfo, RequestUsageInfo};
+use crate::ai::{RequestLimitInfo, RequestUsageInfo, local_completion};
 use crate::ai_assistant::utils::{AssistantTranscriptPart, TranscriptPartSubType};
 use crate::server::server_api::ServerApi;
 use crate::server::server_api::ai::AIClient;
@@ -130,7 +131,8 @@ impl Requests {
             ai_execution_context: None,
         };
 
-        if cached_request_limit_info.is_none()
+        if !ChannelState::is_local_only()
+            && cached_request_limit_info.is_none()
             && AuthStateProvider::as_ref(ctx).get().is_logged_in()
         {
             let ai_client = requests.ai_client.clone();
@@ -185,13 +187,31 @@ impl Requests {
             TranscriptPartSubType::Question,
             raw_request,
         );
+        let local_target = ChannelState::is_local_only()
+            .then(|| local_completion::resolve_active_local_target(ctx, &request_for_api));
 
         let future_handle = ctx.spawn(
             async move {
                 let start_time = Utc::now();
-                (start_time, server_api
-                    .generate_dialogue_answer(transcript, request_for_api, ai_execution_context)
-                    .await)
+                let response = if let Some(target_res) = local_target {
+                    match target_res {
+                        Ok(target) => {
+                            local_completion::complete_dialogue_answer(
+                                target,
+                                transcript,
+                                request_for_api,
+                                ai_execution_context,
+                            )
+                            .await
+                        }
+                        Err(err) => Err(anyhow::Error::new(err)),
+                    }
+                } else {
+                    server_api
+                        .generate_dialogue_answer(transcript, request_for_api, ai_execution_context)
+                        .await
+                };
+                (start_time, response)
             },
             move |model, (start_time, response), ctx| {
                 let succeeded = response.is_ok();
@@ -294,6 +314,25 @@ impl Requests {
                                 TelemetryEvent::WarpAIRequestIssued { result: WarpAIRequestResult::OutOfRequests},
                                 ctx
                             );
+                        }
+                        Err(err) if ChannelState::is_local_only() => {
+                            let response = format!("{err:#}");
+                            let response_in_markdown = markdown_segments_from_text(
+                                transcript_part_index,
+                                TranscriptPartSubType::Answer,
+                                &response,
+                            );
+                            model.current_transcript.push(TranscriptPart {
+                                user: request,
+                                assistant: AssistantTranscriptPart {
+                                    is_error: true,
+                                    copy_all_tooltip_and_button_mouse_handles: None,
+                                    formatted_message: FormattedTranscriptMessage {
+                                        markdown: response_in_markdown,
+                                        raw: response,
+                                    },
+                                },
+                            });
                         }
                         _ => {
                             let response = "We're experiencing technical difficulties right now. Please try again later.".to_owned();

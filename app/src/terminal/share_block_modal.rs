@@ -6,6 +6,7 @@ use parking_lot::FairMutex;
 use pathfinder_geometry::rect::RectF;
 use pathfinder_geometry::vector::{Vector2F, vec2f};
 use serde::Serialize;
+use warp_core::channel::ChannelState;
 use warp_core::send_telemetry_from_ctx;
 use warp_core::ui::appearance::Appearance;
 use warp_core::ui::icons::Icon;
@@ -41,6 +42,7 @@ use warpui::{
 
 use super::grid_renderer::CellGlyphCache;
 use crate::ai::generate_block_title::api::GenerateBlockTitleRequest;
+use crate::ai::local_completion;
 use crate::editor::{
     EditOrigin, EditorView, Event as EditorEvent, SingleLineEditorOptions, TextOptions,
 };
@@ -454,8 +456,17 @@ impl ShareBlockModal {
         };
 
         let block_client = self.block_client.clone();
+        let local_target = ChannelState::is_local_only()
+            .then(|| local_completion::resolve_active_local_target(ctx, &request.command));
         self.title_generation_future_handle = Some(ctx.spawn(
-            async move { block_client.generate_shared_block_title(request).await },
+            async move {
+                if let Some(target_res) = local_target {
+                    let target = target_res.map_err(anyhow::Error::new)?;
+                    local_completion::complete_block_title(target, request).await
+                } else {
+                    block_client.generate_shared_block_title(request).await
+                }
+            },
             |me, response, ctx| {
                 me.title_generation_future_handle = None;
                 if let Ok(resp) = response {
