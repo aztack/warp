@@ -1,0 +1,15 @@
+{
+  "scopes": [
+    { "name": "shared", "patterns": ["/shared/", "packages/shared/"] },
+    { "name": "api", "patterns": ["/api/", "apps/", "-api/"] },
+    { "name": "fe", "patterns": ["/fe/", "apps/", "-fe/", "/frontend/"] }
+  ],
+  "order": [
+    "global",
+    "shared",
+    "api",
+    "fe",
+    "docs",
+    "lock"
+  ]
+}

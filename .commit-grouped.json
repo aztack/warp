@@ -1,0 +1,155 @@
+{
+  "lang": "en",
+  "scopes": [
+    {
+      "name": "lock",
+      "patterns": [
+        "Cargo.lock"
+      ]
+    },
+    {
+      "name": "agents",
+      "patterns": [
+        ".agents/skills/commit-grouped/",
+        ".commit-grouped.json",
+        "skills-lock.json"
+      ]
+    },
+    {
+      "name": "openspec",
+      "patterns": [
+        "openspec/"
+      ]
+    },
+    {
+      "name": "channel",
+      "patterns": [
+        "crates/warp_core/src/channel/",
+        "crates/warp_cli/",
+        "app/src/bin/oss.rs",
+        "crates/warp_tui/src/bin/oss.rs"
+      ]
+    },
+    {
+      "name": "transport",
+      "patterns": [
+        "crates/warp_server_auth/",
+        "crates/http_client/",
+        "crates/warp_server_client/",
+        "app/src/server/server_api"
+      ]
+    },
+    {
+      "name": "runtime",
+      "patterns": [
+        "app/src/lib.rs",
+        "app/src/root_view.rs",
+        "app/src/autoupdate/",
+        "app/src/changelog_model.rs",
+        "app/src/font_fallback.rs",
+        "app/src/server/cloud_objects/listener.rs",
+        "app/src/server/sync_queue.rs",
+        "app/src/settings/ai.rs",
+        "app/src/settings/cloud_preferences_syncer.rs",
+        "app/src/settings_view/mod.rs",
+        "app/src/settings_view/agent_profiles_page.rs",
+        "app/src/workspace/view.rs",
+        "app/src/tui/mod.rs",
+        "crates/warp_tui/src/autoupdate.rs",
+        "crates/warp_tui/src/root_view.rs",
+        "crates/warp_tui/src/session.rs",
+        "crates/warp_tui/src/zero_state_tests.rs"
+      ]
+    },
+    {
+      "name": "ai-config",
+      "patterns": [
+        "crates/ai/",
+        "app/src/ai/custom_endpoints",
+        "app/src/workspaces/user_workspaces/billing_workspace_settings.rs"
+      ]
+    },
+    {
+      "name": "settings-ui",
+      "patterns": [
+        "app/src/settings_view/warp_agent_page.rs",
+        "app/src/settings_view/custom_inference_modal",
+        "app/src/tui_export.rs",
+        "crates/warp_tui/src/api_keys_menu"
+      ]
+    },
+    {
+      "name": "catalog",
+      "patterns": [
+        "app/src/ai/llms",
+        "app/src/ai/request_usage_model",
+        "app/src/ai/blocklist/prompt/prompt_alert.rs",
+        "app/src/terminal/input/models/data_source.rs",
+        "app/src/terminal/view/inline_banner/prompt_suggestions.rs"
+      ]
+    },
+    {
+      "name": "agent",
+      "patterns": [
+        "app/Cargo.toml",
+        "app/src/ai/agent/api",
+        "app/src/ai/blocklist/passive_suggestions/maa.rs"
+      ]
+    },
+    {
+      "name": "local-llm",
+      "patterns": [
+        "crates/local_llm/",
+        "Cargo.toml"
+      ]
+    },
+    {
+      "name": "local-ai",
+      "patterns": [
+        "app/src/ai/mod.rs",
+        "app/src/ai/local_completion.rs",
+        "app/src/ai_assistant/",
+        "app/src/search/command_search/warp_ai.rs",
+        "app/src/code_review/",
+        "app/src/terminal/share_block_modal.rs",
+        "app/src/ai/predict/next_command_model.rs"
+      ]
+    },
+    {
+      "name": "history",
+      "patterns": [
+        "app/src/ai/agent_conversations_model.rs",
+        "app/src/ai/conversation_rename.rs",
+        "app/src/ai/conversation_utils.rs",
+        "app/src/ai/blocklist/history_model"
+      ]
+    },
+    {
+      "name": "harness",
+      "patterns": [
+        "app/src/ai/harness_availability.rs",
+        "app/src/ai/local_harness_setup.rs",
+        "app/src/pane_group/pane/local_harness_launch.rs",
+        "app/src/ai/agent_sdk/"
+      ]
+    }
+  ],
+  "order": [
+    "agents",
+    "openspec",
+    "channel",
+    "transport",
+    "runtime",
+    "ai-config",
+    "settings-ui",
+    "catalog",
+    "local-llm",
+    "agent",
+    "local-ai",
+    "history",
+    "harness",
+    "global",
+    "docs",
+    "lock"
+  ]
+}
