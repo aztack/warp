@@ -140,7 +140,7 @@ fn persisted_provider_api_key_can_be_cleared() {
 fn llm_provider_rejects_unsupported_api_key_provider() {
     assert_eq!(
         LLMProvider::from_api_key_slug("openrouter"),
-        Err("provider must be one of: anthropic, openai, google, grok".to_owned())
+        Err("provider must be one of: deepseek, anthropic, openai, google, grok".to_owned())
     );
 }
 
@@ -283,6 +283,7 @@ fn endpoint_with_keys(
                 name: (*n).into(),
                 alias: a.map(|s| s.into()),
                 config_key: (*cfg).into(),
+                ..Default::default()
             })
             .collect(),
     }
@@ -467,6 +468,7 @@ fn serde_round_trip_empty() {
 #[test]
 fn serde_round_trip_with_provider_keys() {
     let keys = ApiKeys {
+        deepseek: Some("sk-deepseek".into()),
         openai: Some("sk-openai".into()),
         anthropic: Some("sk-ant-abc".into()),
         google: Some("AIzaSy123".into()),
@@ -481,6 +483,7 @@ fn serde_round_trip_with_provider_keys() {
 #[test]
 fn serde_round_trip_with_custom_endpoints() {
     let keys = ApiKeys {
+        deepseek: None,
         openai: None,
         anthropic: None,
         google: None,
@@ -560,18 +563,20 @@ fn provider_key_count_zero_when_empty() {
 #[test]
 fn provider_key_count_counts_each_provider_key() {
     let keys = ApiKeys {
+        deepseek: Some("sk-d".into()),
         openai: Some("sk-o".into()),
         anthropic: Some("sk-a".into()),
         google: Some("AIza".into()),
         open_router: Some("sk-or".into()),
         custom_endpoints: vec![],
     };
-    assert_eq!(keys.provider_key_count(), 4);
+    assert_eq!(keys.provider_key_count(), 5);
 }
 
 #[test]
 fn provider_key_count_ignores_blank_keys_and_endpoints() {
     let keys = ApiKeys {
+        deepseek: None,
         openai: Some("sk-o".into()),
         anthropic: Some("   ".into()),
         google: None,
@@ -700,6 +705,7 @@ fn display_label_uses_alias_when_present() {
         name: "raw-name".into(),
         alias: Some("My Alias".into()),
         config_key: "k".into(),
+        ..Default::default()
     };
     assert_eq!(m.display_label(), "My Alias");
 }
@@ -710,6 +716,7 @@ fn display_label_falls_back_to_name_when_alias_missing() {
         name: "raw-name".into(),
         alias: None,
         config_key: "k".into(),
+        ..Default::default()
     };
     assert_eq!(m.display_label(), "raw-name");
 }
@@ -720,6 +727,7 @@ fn display_label_falls_back_to_name_when_alias_is_whitespace() {
         name: "raw-name".into(),
         alias: Some("   ".into()),
         config_key: "k".into(),
+        ..Default::default()
     };
     assert_eq!(m.display_label(), "raw-name");
 }

@@ -6,6 +6,7 @@ use crate::api_keys::ApiKeys;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum LLMProvider {
+    DeepSeek,
     OpenAI,
     Anthropic,
     Google,
@@ -14,12 +15,18 @@ pub enum LLMProvider {
 }
 
 impl LLMProvider {
-    pub const API_KEY_PROVIDERS: [Self; 4] =
-        [Self::OpenAI, Self::Anthropic, Self::Google, Self::Xai];
-    pub const API_KEY_PROVIDER_VALUE_NAME: &'static str = "openai|anthropic|google|grok";
+    pub const API_KEY_PROVIDERS: [Self; 5] = [
+        Self::DeepSeek,
+        Self::OpenAI,
+        Self::Anthropic,
+        Self::Google,
+        Self::Xai,
+    ];
+    pub const API_KEY_PROVIDER_VALUE_NAME: &'static str = "deepseek|openai|anthropic|google|grok";
 
     pub fn icon(self) -> Option<Icon> {
         match self {
+            Self::DeepSeek => None,
             Self::OpenAI => Some(Icon::OpenAILogo),
             Self::Anthropic => Some(Icon::ClaudeLogo),
             Self::Google => Some(Icon::GeminiLogo),
@@ -28,12 +35,15 @@ impl LLMProvider {
         }
     }
     pub fn supports_pasted_api_key(self) -> bool {
-        matches!(self, Self::OpenAI | Self::Anthropic | Self::Google)
+        matches!(
+            self,
+            Self::DeepSeek | Self::OpenAI | Self::Anthropic | Self::Google
+        )
     }
 
     pub fn api_key_placeholder(self) -> Option<&'static str> {
         match self {
-            Self::OpenAI => Some("sk-..."),
+            Self::DeepSeek | Self::OpenAI => Some("sk-..."),
             Self::Anthropic => Some("sk-ant-..."),
             Self::Google => Some("AIzaSy..."),
             Self::Xai | Self::Unknown => None,
@@ -42,6 +52,7 @@ impl LLMProvider {
 
     pub fn display_name(self) -> &'static str {
         match self {
+            Self::DeepSeek => "DeepSeek",
             Self::OpenAI => "OpenAI",
             Self::Anthropic => "Anthropic",
             Self::Google => "Google",
@@ -52,6 +63,7 @@ impl LLMProvider {
 
     pub fn api_key_slug(self) -> Option<&'static str> {
         match self {
+            Self::DeepSeek => Some("deepseek"),
             Self::OpenAI => Some("openai"),
             Self::Anthropic => Some("anthropic"),
             Self::Google => Some("google"),
@@ -62,16 +74,20 @@ impl LLMProvider {
 
     pub fn from_api_key_slug(value: &str) -> Result<Self, String> {
         match value.trim().to_ascii_lowercase().as_str() {
+            "deepseek" | "deep-seek" => Ok(Self::DeepSeek),
             "openai" | "open-ai" => Ok(Self::OpenAI),
             "anthropic" => Ok(Self::Anthropic),
             "google" => Ok(Self::Google),
             "grok" | "xai" | "x-ai" => Ok(Self::Xai),
-            _ => Err("provider must be one of: anthropic, openai, google, grok".to_owned()),
+            _ => {
+                Err("provider must be one of: deepseek, anthropic, openai, google, grok".to_owned())
+            }
         }
     }
 
     pub fn api_key(self, keys: &ApiKeys) -> Option<&str> {
         match self {
+            Self::DeepSeek => keys.deepseek.as_deref(),
             Self::OpenAI => keys.openai.as_deref(),
             Self::Anthropic => keys.anthropic.as_deref(),
             Self::Google => keys.google.as_deref(),
@@ -81,6 +97,7 @@ impl LLMProvider {
 
     pub(crate) fn set_api_key(self, keys: &mut ApiKeys, key: Option<String>) -> bool {
         match self {
+            Self::DeepSeek => keys.deepseek = key,
             Self::OpenAI => keys.openai = key,
             Self::Anthropic => keys.anthropic = key,
             Self::Google => keys.google = key,

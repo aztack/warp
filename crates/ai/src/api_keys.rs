@@ -10,6 +10,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 use sha2::{Digest, Sha256};
 use url::Url;
 use uuid::Uuid;
+use warp_core::channel::ChannelState;
 use warp_core::send_telemetry_from_ctx;
 use warp_errors::report_error;
 use warp_multi_agent_api as api;
@@ -87,6 +88,7 @@ impl ChatGPTConnectFailure {
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ApiKeys {
+    pub deepseek: Option<String>,
     pub google: Option<String>,
     pub anthropic: Option<String>,
     pub openai: Option<String>,
@@ -369,17 +371,71 @@ impl schemars::JsonSchema for CustomEndpointDefinitions {
 }
 
 pub fn validate_custom_endpoint_url(value: &str) -> Result<(), &'static str> {
+    validate_custom_endpoint_url_for_mode(value, ChannelState::is_local_only())
+}
+
+/// Validates a custom endpoint URL under explicit local-only vs cloud-mode rules.
+pub fn validate_custom_endpoint_url_for_mode(
+    value: &str,
+    local_only: bool,
+) -> Result<(), &'static str> {
     let parsed = Url::parse(value).map_err(|_| "Invalid URL")?;
-    if parsed.scheme() != "https" {
+    if local_only {
+        if !matches!(parsed.scheme(), "http" | "https") {
+            return Err("URL must use HTTP or HTTPS");
+        }
+    } else if parsed.scheme() != "https" {
         return Err("URL must use HTTPS");
     }
     let Some(host) = parsed.host_str().filter(|host| !host.is_empty()) else {
         return Err("URL must include a host");
     };
-    if is_restricted_host(host) {
+    if !local_only && is_restricted_host(host) {
         return Err("URL must not use a local or private host");
     }
     Ok(())
+}
+
+/// Returns whether `value` points to a loopback host (`localhost`, `127.0.0.1`, `::1`, etc.).
+pub fn is_loopback_endpoint_url(value: &str) -> bool {
+    let Ok(parsed) = Url::parse(value) else {
+        return false;
+    };
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    let host = host
+        .strip_prefix('[')
+        .and_then(|host| host.strip_suffix(']'))
+        .unwrap_or(host);
+    host.eq_ignore_ascii_case("localhost")
+        || host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
+}
+
+/// Normalizes a user-supplied base URL into a `/models` discovery endpoint URL.
+pub fn normalize_models_list_url(base_url: &str) -> Option<String> {
+    let mut parsed = Url::parse(base_url.trim()).ok()?;
+    if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
+        return None;
+    }
+    let trimmed_path = parsed.path().trim_end_matches('/');
+    let base_path = trimmed_path
+        .strip_suffix("/chat/completions")
+        .or_else(|| trimmed_path.strip_suffix("/messages"))
+        .or_else(|| trimmed_path.strip_suffix("/responses"))
+        .unwrap_or(trimmed_path)
+        .trim_end_matches('/');
+    let models_path = if base_path.ends_with("/models") {
+        base_path.to_owned()
+    } else if base_path.is_empty() {
+        "/v1/models".to_owned()
+    } else {
+        format!("{base_path}/models")
+    };
+    parsed.set_path(&models_path);
+    parsed.set_query(None);
+    parsed.set_fragment(None);
+    Some(parsed.into())
 }
 
 fn is_restricted_host(host: &str) -> bool {
@@ -418,6 +474,10 @@ pub struct CustomEndpointModel {
     /// as the `CustomModelProviders.providers[*].models[*].config_key` on the request wire.
     /// Generated as a UUIDv4 at model creation.
     pub config_key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_window: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vision_supported: Option<bool>,
 }
 
 impl CustomEndpointModel {
@@ -433,21 +493,25 @@ impl CustomEndpointModel {
 
 impl ApiKeys {
     pub fn has_any_key(&self) -> bool {
-        self.openai.is_some()
+        self.deepseek.is_some()
+            || self.openai.is_some()
             || self.anthropic.is_some()
             || self.google.is_some()
             || self.open_router.is_some()
-            || self
-                .custom_endpoints
-                .iter()
-                .any(|endpoint| !endpoint.api_key.trim().is_empty())
+            || self.custom_endpoints.iter().any(|endpoint| {
+                !endpoint.api_key.trim().is_empty()
+                    || (ChannelState::is_local_only()
+                        && !endpoint.url.trim().is_empty()
+                        && !endpoint.models.is_empty())
+            })
     }
 
     /// Number of single-provider API keys currently configured (OpenAI,
-    /// Anthropic, Google, OpenRouter). Custom endpoints are counted separately
+    /// DeepSeek, Anthropic, Google, OpenRouter). Custom endpoints are counted separately
     /// via `custom_endpoints`.
     pub fn provider_key_count(&self) -> usize {
         [
+            &self.deepseek,
             &self.openai,
             &self.anthropic,
             &self.google,
@@ -627,6 +691,7 @@ fn provider_telemetry_provider(
     provider: LLMProvider,
 ) -> Option<ProviderCredentialTelemetryProvider> {
     match provider {
+        LLMProvider::DeepSeek => None,
         LLMProvider::OpenAI => Some(ProviderCredentialTelemetryProvider::OpenAi),
         LLMProvider::Anthropic => Some(ProviderCredentialTelemetryProvider::Anthropic),
         LLMProvider::Google => Some(ProviderCredentialTelemetryProvider::Google),
@@ -859,11 +924,12 @@ impl ApiKeyManager {
     /// subscription.
     pub fn has_any_key(&self) -> bool {
         self.keys.provider_key_count() > 0
-            || self
-                .custom_endpoints
-                .resolved
-                .iter()
-                .any(|endpoint| !endpoint.api_key.trim().is_empty())
+            || self.custom_endpoints.resolved.iter().any(|endpoint| {
+                !endpoint.api_key.trim().is_empty()
+                    || (ChannelState::is_local_only()
+                        && !endpoint.url.trim().is_empty()
+                        && !endpoint.models.is_empty())
+            })
             || self.has_grok_subscription()
             || self.has_chatgpt_subscription()
     }
@@ -1012,6 +1078,8 @@ impl ApiKeyManager {
                     config_key: config_key
                         .filter(|k| !k.is_empty())
                         .unwrap_or_else(|| Uuid::new_v4().to_string()),
+                    context_window: None,
+                    vision_supported: None,
                 })
                 .collect(),
         });
@@ -1051,6 +1119,8 @@ impl ApiKeyManager {
                     config_key: config_key
                         .filter(|k| !k.is_empty())
                         .unwrap_or_else(|| Uuid::new_v4().to_string()),
+                    context_window: None,
+                    vision_supported: None,
                 })
                 .collect(),
         };
@@ -1134,7 +1204,10 @@ impl ApiKeyManager {
             .custom_endpoints
             .resolved
             .iter()
-            .filter(|endpoint| !endpoint.url.trim().is_empty() && !endpoint.api_key.is_empty())
+            .filter(|endpoint| {
+                !endpoint.url.trim().is_empty()
+                    && (ChannelState::is_local_only() || !endpoint.api_key.is_empty())
+            })
             .map(
                 |endpoint| api::request::settings::custom_model_providers::CustomModelProvider {
                     base_url: endpoint.url.clone(),

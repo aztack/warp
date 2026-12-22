@@ -56,6 +56,7 @@ fn removal_succeeds_when_credential_cleanup_fails() {
                         name: "model".to_owned(),
                         alias: None,
                         config_key: "config-key".to_owned(),
+                        ..Default::default()
                     }],
                 },
             )

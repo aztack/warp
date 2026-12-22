@@ -123,11 +123,11 @@ pub(crate) fn init(launch_mode: &LaunchMode, ctx: &mut AppContext) {
     ctx.add_singleton_model(|ctx| CustomEndpointSettingsModel::new(launch_mode, ctx));
 }
 
-pub(crate) fn add(params: CustomEndpointParams, ctx: &mut AppContext) -> anyhow::Result<usize> {
+pub fn add(params: CustomEndpointParams, ctx: &mut AppContext) -> anyhow::Result<usize> {
     let mut definitions = AISettings::as_ref(ctx).custom_endpoints.value().clone();
     let id = CustomEndpointId::generated();
     let key = params.api_key.clone();
-    definitions.insert(id.clone(), definition_from_params(params))?;
+    definitions.insert(id.clone(), definition_from_params(params, None))?;
     ApiKeyManager::handle(ctx).update(ctx, |manager, ctx| {
         manager.persist_custom_endpoint_key(id.clone(), Some(key), ctx)
     })?;
@@ -141,7 +141,7 @@ pub(crate) fn add(params: CustomEndpointParams, ctx: &mut AppContext) -> anyhow:
     Ok(AISettings::as_ref(ctx).custom_endpoints.value().len() - 1)
 }
 
-pub(crate) fn save(
+pub fn save(
     index: usize,
     params: CustomEndpointParams,
     ctx: &mut AppContext,
@@ -151,7 +151,11 @@ pub(crate) fn save(
         .id_at(index)
         .cloned()
         .ok_or_else(|| anyhow::anyhow!("custom endpoint index is out of bounds"))?;
-    definitions.insert(id.clone(), definition_from_params(params.clone()))?;
+    let existing = definitions.get(&id).cloned();
+    definitions.insert(
+        id.clone(),
+        definition_from_params(params.clone(), existing.as_ref()),
+    )?;
     let old_key = ApiKeyManager::as_ref(ctx)
         .custom_endpoint_key(&id)
         .map(ToOwned::to_owned);
@@ -168,7 +172,7 @@ pub(crate) fn save(
     Ok(())
 }
 
-pub(crate) fn remove(index: usize, ctx: &mut AppContext) -> anyhow::Result<()> {
+pub fn remove(index: usize, ctx: &mut AppContext) -> anyhow::Result<()> {
     let mut definitions = AISettings::as_ref(ctx).custom_endpoints.value().clone();
     let id = definitions
         .id_at(index)
@@ -183,7 +187,10 @@ pub(crate) fn remove(index: usize, ctx: &mut AppContext) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn definition_from_params(params: CustomEndpointParams) -> CustomEndpointDefinition {
+fn definition_from_params(
+    params: CustomEndpointParams,
+    existing: Option<&CustomEndpointDefinition>,
+) -> CustomEndpointDefinition {
     CustomEndpointDefinition {
         name: params.name,
         base_url: params.url,
@@ -191,12 +198,22 @@ fn definition_from_params(params: CustomEndpointParams) -> CustomEndpointDefinit
         models: params
             .models
             .into_iter()
-            .map(|(name, alias, config_key)| CustomEndpointModel {
-                name,
-                alias,
-                config_key: config_key
+            .map(|(name, alias, config_key)| {
+                let config_key = config_key
                     .filter(|key| !key.trim().is_empty())
-                    .unwrap_or_else(|| Uuid::new_v4().to_string()),
+                    .unwrap_or_else(|| Uuid::new_v4().to_string());
+                let existing_model = existing.and_then(|def| {
+                    def.models
+                        .iter()
+                        .find(|model| model.config_key == config_key)
+                });
+                CustomEndpointModel {
+                    name,
+                    alias,
+                    config_key,
+                    context_window: existing_model.and_then(|model| model.context_window),
+                    vision_supported: existing_model.and_then(|model| model.vision_supported),
+                }
             })
             .collect(),
     }
