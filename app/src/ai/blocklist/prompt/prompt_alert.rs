@@ -1,6 +1,7 @@
 use ai::api_keys::ApiKeyManager;
 use cloud_objects::ids::ServerId;
 use markdown_parser::{FormattedText, FormattedTextFragment, FormattedTextLine};
+use warp_core::channel::ChannelState;
 use warp_core::ui::appearance::Appearance;
 use warp_core::ui::icons::Icon;
 use warp_server_auth::auth_state::AuthStateProvider;
@@ -16,6 +17,7 @@ use warpui::{
 use crate::ai::AIRequestUsageModel;
 use crate::ai::blocklist::error_color;
 use crate::ai::credit_availability::{AICreditAvailability, AICreditDenialReason};
+use crate::ai::llms::LLMPreferences;
 use crate::network::NetworkStatus;
 use crate::settings_view::{AdminActions, SettingsSection};
 use crate::workspace::WorkspaceAction;
@@ -26,6 +28,8 @@ use crate::workspaces::workspace::Workspace;
 const ANONYMOUS_USER_REQUEST_LIMIT_SOFT_GATE_PERCENTAGE: f32 = 0.5;
 
 const NO_CONNECTION_PRIMARY_TEXT: &str = "No internet connection";
+const NO_PERSONAL_MODEL_PRIMARY_TEXT: &str = "No personal model configured";
+const CONFIGURE_PERSONAL_MODEL_ACTION_TEXT: &str = "Configure model";
 const ANONYMOUS_USER_REQUEST_LIMIT_SOFT_GATE_PRIMARY_TEXT: &str = "";
 const ANONYMOUS_USER_REQUEST_LIMIT_HARD_GATE_PRIMARY_TEXT: &str = "At Limit -";
 const DELINQUENT_DUE_TO_PAYMENT_ISSUE_PRIMARY_TEXT: &str = "Restricted due to payment issue";
@@ -88,6 +92,7 @@ fn enterprise_limit_cta(
             false,
         ),
         PromptAlertState::NoConnection
+        | PromptAlertState::NoPersonalModelConfigured
         | PromptAlertState::AnonymousUserRequestLimitSoftGate
         | PromptAlertState::AnonymousUserRequestLimitHardGate
         | PromptAlertState::DelinquentDueToPaymentIssue
@@ -158,6 +163,8 @@ pub enum PromptAlertState {
     EnterpriseWorkspaceSpendLimitReached,
     /// The user has reached the request limit.
     RequestLimitReached,
+    /// Local-only mode has no personal provider API key or custom endpoint configured.
+    NoPersonalModelConfigured,
     /// No alert should be displayed.
     NoAlert,
 }
@@ -166,6 +173,7 @@ impl PromptAlertState {
     fn primary_text(&self) -> &'static str {
         match self {
             Self::NoConnection => NO_CONNECTION_PRIMARY_TEXT,
+            Self::NoPersonalModelConfigured => NO_PERSONAL_MODEL_PRIMARY_TEXT,
             Self::AnonymousUserRequestLimitSoftGate => {
                 ANONYMOUS_USER_REQUEST_LIMIT_SOFT_GATE_PRIMARY_TEXT
             }
@@ -199,7 +207,7 @@ impl PromptAlertState {
             | Self::EnterpriseUnassignedUserSpendLimitReached
             | Self::EnterpriseWorkspaceSpendLimitReached
             | Self::RequestLimitReached => Some(self.primary_text()),
-            Self::NoConnection | Self::NoAlert => None,
+            Self::NoConnection | Self::NoPersonalModelConfigured | Self::NoAlert => None,
         }
     }
 }
@@ -216,6 +224,7 @@ impl PromptAlertView {
         let user_workspaces = UserWorkspaces::handle(ctx);
         let network_status = NetworkStatus::handle(ctx);
         let api_key_manager = ApiKeyManager::handle(ctx);
+        let llm_preferences = LLMPreferences::handle(ctx);
 
         ctx.subscribe_to_model(&request_usage_model, |me, _, _, ctx| {
             me.state =
@@ -241,6 +250,12 @@ impl PromptAlertView {
             ctx.notify();
         });
 
+        ctx.subscribe_to_model(&llm_preferences, |me, _, _, ctx| {
+            me.state =
+                Self::determine_state(&UserWorkspaces::as_ref(ctx).team_context_for_view(ctx), ctx);
+            ctx.notify();
+        });
+
         let state = {
             let user_workspaces = UserWorkspaces::as_ref(ctx);
             let scope = user_workspaces.team_context_for_view(ctx);
@@ -255,6 +270,18 @@ impl PromptAlertView {
     }
 
     pub fn determine_state<S: TeamScope + ?Sized>(scope: &S, app: &AppContext) -> PromptAlertState {
+        if ChannelState::is_local_only() {
+            if !AIRequestUsageModel::as_ref(app).has_any_ai_remaining(scope, app) {
+                return PromptAlertState::NoPersonalModelConfigured;
+            }
+            if !NetworkStatus::as_ref(app).is_online()
+                && !LLMPreferences::as_ref(app).is_active_model_loopback(scope, app)
+            {
+                return PromptAlertState::NoConnection;
+            }
+            return PromptAlertState::NoAlert;
+        }
+
         // First, if the user is offline, no AI features will work.
         if !NetworkStatus::as_ref(app).is_online() {
             return PromptAlertState::NoConnection;
@@ -413,6 +440,16 @@ impl PromptAlertView {
 
         match state {
             PromptAlertState::NoConnection => {}
+            PromptAlertState::NoPersonalModelConfigured => {
+                text_fragments.push(FormattedTextFragment::plain_text("  "));
+                text_fragments.push(FormattedTextFragment::hyperlink_action(
+                    CONFIGURE_PERSONAL_MODEL_ACTION_TEXT,
+                    WorkspaceAction::ShowSettingsPageWithSearch {
+                        search_query: "api".to_string(),
+                        section: Some(SettingsSection::WarpAgent),
+                    },
+                ));
+            }
             PromptAlertState::AnonymousUserRequestLimitSoftGate
             | PromptAlertState::AnonymousUserRequestLimitHardGate => {
                 text_fragments.push(FormattedTextFragment::plain_text("  "));
@@ -536,6 +573,7 @@ fn does_alert_block_ai_requests(state: &PromptAlertState) -> bool {
     match state {
         PromptAlertState::AnonymousUserRequestLimitSoftGate | PromptAlertState::NoAlert => false,
         PromptAlertState::NoConnection
+        | PromptAlertState::NoPersonalModelConfigured
         | PromptAlertState::AnonymousUserRequestLimitHardGate
         | PromptAlertState::DelinquentDueToPaymentIssue
         | PromptAlertState::OveragesToggleableButNotEnabled

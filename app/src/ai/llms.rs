@@ -2,13 +2,15 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, OnceLock};
 
 use ai::api_keys::{
-    ApiKeyManager, ApiKeyManagerEvent, ChatGPTConnectionStatus, CustomEndpoint, CustomEndpointModel,
+    ApiKeyManager, ApiKeyManagerEvent, ApiKeys, ChatGPTConnectionStatus, CustomEndpoint,
+    CustomEndpointModel, is_loopback_endpoint_url,
 };
 use ai::llm_id::LLMId;
 use ai::llm_provider::LLMProvider;
 use cloud_objects::ids::ServerId;
 use parking_lot::FairMutex;
 use serde::{Deserialize, Serialize, de};
+use warp_core::channel::ChannelState;
 use warp_core::ui::Icon;
 use warp_errors::report_error;
 use warp_features::FeatureFlag;
@@ -49,6 +51,7 @@ pub fn is_using_api_key_for_provider_in_conversation(
     let manager = ApiKeyManager::as_ref(app);
 
     match provider {
+        LLMProvider::DeepSeek => manager.keys().deepseek.is_some(),
         LLMProvider::OpenAI => {
             manager.keys().openai.is_some()
                 || is_chatgpt_subscription_active_in_conversation(manager, conversation)
@@ -834,6 +837,11 @@ pub struct LLMPreferences {
     /// Rebuilt from scratch on every `ApiKeyManagerEvent::KeysUpdated`, so adds, edits, and
     /// removals all immediately propagate to the picker.
     custom_llms: Vec<LLMInfo>,
+    /// Built-in DeepSeek presets shown first in local-only mode when `ApiKeys.deepseek` is set.
+    local_deepseek_llms: Vec<LLMInfo>,
+    /// Built-in presets for other configured first-party keys (Anthropic, OpenAI, Google)
+    /// shown in local-only mode after DeepSeek and custom endpoints.
+    local_other_provider_llms: Vec<LLMInfo>,
     /// All custom model routers, including both local and cloud-backed.
     custom_model_routers: Vec<CustomModelRouter>,
     /// Whether the server held delegated ChatGPT credentials as of the last observed
@@ -857,6 +865,10 @@ impl LLMPreferences {
             &ApiKeyManager::handle(ctx),
             |me, _, event: &ApiKeyManagerEvent, ctx| {
                 me.rebuild_custom_llms(ctx);
+                if Self::local_custom_model_routers_enabled() {
+                    me.rebuild_custom_model_routers(ctx);
+                    me.reconcile_stale_custom_router_selection(ctx);
+                }
                 me.reconcile_disabled_model_preferences_for_known_scopes(ctx);
                 ctx.emit(LLMPreferencesEvent::UpdatedAvailableLLMs);
                 if matches!(event, ApiKeyManagerEvent::ChatGPTConnectionUpdated) {
@@ -867,7 +879,7 @@ impl LLMPreferences {
 
         // Rebuild custom model routers whenever the local `model_configs/` directory
         // changes, and reconcile any now-stale local selection.
-        if FeatureFlag::CustomModelRouters.is_enabled() {
+        if Self::local_custom_model_routers_enabled() {
             ctx.subscribe_to_model(&WarpConfig::handle(ctx), |me, _, event, ctx| {
                 if matches!(event, WarpConfigUpdateEvent::ModelConfigs) {
                     me.rebuild_custom_model_routers(ctx);
@@ -878,6 +890,8 @@ impl LLMPreferences {
 
         let base_llm_for_terminal_view = HashMap::new();
         let custom_llms = build_custom_llm_infos(ApiKeyManager::as_ref(ctx).custom_endpoints());
+        let (local_deepseek_llms, local_other_provider_llms) =
+            build_local_provider_llm_infos(ApiKeyManager::as_ref(ctx).keys());
 
         let mut me = Self {
             agent_mode_models_unavailable: HashMap::new(),
@@ -885,13 +899,15 @@ impl LLMPreferences {
             base_llm_for_terminal_view,
             computer_use_llm_for_terminal_view: HashMap::new(),
             custom_llms,
+            local_deepseek_llms,
+            local_other_provider_llms,
             custom_model_routers: Vec::new(),
             last_seen_chatgpt_subscription_connected: None,
         };
 
         // Seed from any already-loaded local config (the async load emits
         // `ModelConfigs` shortly after startup to populate fully).
-        if FeatureFlag::CustomModelRouters.is_enabled() {
+        if Self::local_custom_model_routers_enabled() {
             me.rebuild_custom_model_routers(ctx);
         }
 
@@ -1000,10 +1016,55 @@ impl LLMPreferences {
         available: &'a AvailableLLMs,
         app: &'a AppContext,
     ) -> &'a LLMInfo {
+        if ChannelState::is_local_only() {
+            return self
+                .local_catalog_choices(app)
+                .next()
+                .unwrap_or_else(|| available.default_llm_info());
+        }
         available
             .usable_default_llm_info(app)
             .or_else(|| self.custom_llm_choices(app).next())
             .unwrap_or_else(|| available.default_llm_info())
+    }
+
+    fn local_provider_llm_info_for_id(&self, id: &LLMId) -> Option<&LLMInfo> {
+        self.local_deepseek_llms
+            .iter()
+            .chain(self.local_other_provider_llms.iter())
+            .find(|info| info.id == *id)
+    }
+
+    /// Prioritized local-only model catalog: DeepSeek presets -> custom endpoints ->
+    /// other configured first-party providers.
+    fn local_catalog_choices<'a>(
+        &'a self,
+        app: &'a AppContext,
+    ) -> impl Iterator<Item = &'a LLMInfo> {
+        self.local_deepseek_llms
+            .iter()
+            .chain(self.custom_llm_choices(app))
+            .chain(self.local_other_provider_llms.iter())
+    }
+
+    /// Returns whether the active Agent Mode model targets a loopback custom endpoint
+    /// (e.g. Ollama or LM Studio on localhost / 127.0.0.1 / ::1).
+    pub fn is_active_model_loopback<S: TeamScope + ?Sized>(
+        &self,
+        scope: &S,
+        app: &AppContext,
+    ) -> bool {
+        let active_id = &self.get_active_base_model(scope, app, None).id;
+        ApiKeyManager::as_ref(app)
+            .custom_endpoints()
+            .iter()
+            .any(|endpoint| {
+                is_loopback_endpoint_url(&endpoint.url)
+                    && endpoint
+                        .models
+                        .iter()
+                        .any(|model| model.config_key == active_id.as_str())
+            })
     }
 
     /// Resolves `id` against `available` (a feature's server-provided model
@@ -1019,6 +1080,12 @@ impl LLMPreferences {
         id: &LLMId,
         app: &'a AppContext,
     ) -> Option<&'a LLMInfo> {
+        if ChannelState::is_local_only() {
+            return self
+                .local_provider_llm_info_for_id(id)
+                .or_else(|| self.custom_llm_info_for_id_if_enabled(id, app))
+                .or_else(|| self.custom_router_llm_info_for_id_if_enabled(id));
+        }
         Self::server_info_for_id_router_gated(available, id)
             .or_else(|| self.custom_llm_info_for_id_if_enabled(id, app))
             .or_else(|| self.custom_router_llm_info_for_id_if_enabled(id))
@@ -1030,6 +1097,12 @@ impl LLMPreferences {
         id: &LLMId,
         app: &'a AppContext,
     ) -> Option<&'a LLMInfo> {
+        if ChannelState::is_local_only() {
+            return self
+                .local_provider_llm_info_for_id(id)
+                .or_else(|| self.custom_llm_info_for_id_if_enabled(id, app))
+                .or_else(|| self.custom_router_llm_info_for_id_if_enabled(id));
+        }
         Self::server_info_for_id_router_gated(available, id)
             .filter(|info| is_usable_llm(info, app))
             .or_else(|| self.custom_llm_info_for_id_if_enabled(id, app))
@@ -1096,6 +1169,7 @@ impl LLMPreferences {
         app: &'a AppContext,
     ) -> impl Iterator<Item = &'a LLMInfo> + use<'a> {
         let routers_enabled = FeatureFlag::CustomModelRouters.is_enabled();
+        let local_only = ChannelState::is_local_only();
         UserWorkspaces::as_ref(app)
             .feature_model_choice_for_team_uid(team_uid)
             .agent_mode
@@ -1104,9 +1178,17 @@ impl LLMPreferences {
             // Gate cloud/team routers behind the same flag as local routers so
             // the entire custom-router feature is controlled by one flag.
             .filter(move |llm| {
-                routers_enabled || !custom_model_routers::is_cloud_custom_router_id(llm.id.as_str())
+                !local_only
+                    && (routers_enabled
+                        || !custom_model_routers::is_cloud_custom_router_id(llm.id.as_str()))
             })
+            .chain(self.local_deepseek_llms.iter().filter(move |_| local_only))
             .chain(self.custom_llm_choices(app))
+            .chain(
+                self.local_other_provider_llms
+                    .iter()
+                    .filter(move |_| local_only),
+            )
             .chain(self.custom_router_choices())
     }
 
@@ -1131,17 +1213,26 @@ impl LLMPreferences {
     ) -> impl Iterator<Item = &'a LLMInfo> + use<'a, S> {
         // Don't show admin-disabled models in the dropdown
         let routers_enabled = FeatureFlag::CustomModelRouters.is_enabled();
+        let local_only = ChannelState::is_local_only();
         UserWorkspaces::as_ref(app)
             .feature_model_choice_for_scope(scope)
             .coding
             .choices
             .iter()
-            .filter(|llm| !matches!(llm.disable_reason, Some(DisableReason::AdminDisabled)))
+            .filter(move |llm| {
+                !local_only && !matches!(llm.disable_reason, Some(DisableReason::AdminDisabled))
+            })
             // Gate cloud/team routers behind the same flag as local routers.
             .filter(move |llm| {
                 routers_enabled || !custom_model_routers::is_cloud_custom_router_id(llm.id.as_str())
             })
+            .chain(self.local_deepseek_llms.iter().filter(move |_| local_only))
             .chain(self.custom_llm_choices(app))
+            .chain(
+                self.local_other_provider_llms
+                    .iter()
+                    .filter(move |_| local_only),
+            )
             .chain(self.custom_router_choices())
     }
 
@@ -1152,11 +1243,20 @@ impl LLMPreferences {
         app: &'a AppContext,
     ) -> impl Iterator<Item = &'a LLMInfo> + use<'a, S> {
         // Don't show admin-disabled models in the dropdown
+        let local_only = ChannelState::is_local_only();
         self.get_cli_agent_available(scope.team_uid(), app)
             .choices
             .iter()
-            .filter(|llm| !matches!(llm.disable_reason, Some(DisableReason::AdminDisabled)))
+            .filter(move |llm| {
+                !local_only && !matches!(llm.disable_reason, Some(DisableReason::AdminDisabled))
+            })
+            .chain(self.local_deepseek_llms.iter().filter(move |_| local_only))
             .chain(self.custom_llm_choices(app))
+            .chain(
+                self.local_other_provider_llms
+                    .iter()
+                    .filter(move |_| local_only),
+            )
     }
 
     /// Returns the `LLMInfo` for the CLI agent model.
@@ -1313,6 +1413,12 @@ impl LLMPreferences {
     /// Falls back to the user's custom-endpoint LLMs when the id isn't a server-known model
     /// id (e.g. when it's a `config_key` UUID).
     pub fn get_llm_info<'a>(&'a self, id: &LLMId, app: &'a AppContext) -> Option<&'a LLMInfo> {
+        if ChannelState::is_local_only() {
+            return self
+                .local_provider_llm_info_for_id(id)
+                .or_else(|| self.custom_llm_info_for_id(id))
+                .or_else(|| self.custom_router_llm_info_for_id(id));
+        }
         let workspaces = UserWorkspaces::as_ref(app);
         workspaces
             .current_workspace()
@@ -1424,16 +1530,19 @@ impl LLMPreferences {
     }
 
     fn custom_router_llm_info_for_id_if_enabled(&self, id: &LLMId) -> Option<&LLMInfo> {
-        FeatureFlag::CustomModelRouters
-            .is_enabled()
+        Self::local_custom_model_routers_enabled()
             .then(|| self.custom_router_llm_info_for_id(id))
             .flatten()
+    }
+
+    fn local_custom_model_routers_enabled() -> bool {
+        FeatureFlag::CustomModelRouters.is_enabled() || ChannelState::is_local_only()
     }
 
     /// Iterator over the custom router picker entries, gated on the feature flag.
     /// Mirrors [`Self::custom_llm_choices`].
     pub fn custom_router_choices(&self) -> impl Iterator<Item = &LLMInfo> {
-        let enabled = FeatureFlag::CustomModelRouters.is_enabled();
+        let enabled = Self::local_custom_model_routers_enabled();
         self.custom_model_routers
             .iter()
             .filter(move |_| enabled)
@@ -1489,7 +1598,15 @@ impl LLMPreferences {
             let unknown: Vec<&str> = router
                 .all_targets()
                 .into_iter()
-                .filter(|id| self.get_llm_info(&LLMId::from(*id), ctx).is_none())
+                .filter(|id| {
+                    let known_by_id = self.get_llm_info(&LLMId::from(*id), ctx).is_some();
+                    let known_local_model_name = ChannelState::is_local_only()
+                        && ApiKeyManager::as_ref(ctx)
+                            .custom_endpoints()
+                            .iter()
+                            .any(|ep| ep.models.iter().any(|m| m.name == *id));
+                    !known_by_id && !known_local_model_name
+                })
                 .collect();
             if unknown.is_empty() {
                 return true;
@@ -1571,7 +1688,11 @@ impl LLMPreferences {
     /// with synthetic `LLMInfo`s. Called on every `ApiKeyManagerEvent::KeysUpdated`, so adds,
     /// edits, and removals all propagate immediately.
     fn rebuild_custom_llms(&mut self, app: &AppContext) {
-        self.custom_llms = build_custom_llm_infos(ApiKeyManager::as_ref(app).custom_endpoints());
+        let manager = ApiKeyManager::as_ref(app);
+        self.custom_llms = build_custom_llm_infos(manager.custom_endpoints());
+        let (deepseek, other) = build_local_provider_llm_infos(manager.keys());
+        self.local_deepseek_llms = deepseek;
+        self.local_other_provider_llms = other;
     }
 
     fn sanitize_disabled_custom_model_preferences(&mut self, ctx: &mut ModelContext<Self>) {
@@ -1993,7 +2114,7 @@ impl LLMPreferences {
         ctx: &mut ModelContext<Self>,
     ) {
         // Don't try to fetch auth'd models if the user is not logged in yet.
-        if !AuthStateProvider::as_ref(ctx).get().is_logged_in() {
+        if ChannelState::is_local_only() || !AuthStateProvider::as_ref(ctx).get().is_logged_in() {
             return;
         }
 
@@ -2023,6 +2144,9 @@ impl LLMPreferences {
 
     /// No auth required (i.e. to populate the pre-login onboarding picker).
     fn refresh_public_models(&self, ctx: &mut ModelContext<Self>) {
+        if ChannelState::is_local_only() {
+            return;
+        }
         let ai_api_client = ServerApiProvider::as_ref(ctx).get_ai_client();
         ctx.spawn(
             async move { ai_api_client.get_free_available_models(None).await },
@@ -2046,6 +2170,9 @@ impl LLMPreferences {
         scope: &(impl TeamScope + ?Sized),
         ctx: &mut ModelContext<Self>,
     ) {
+        if ChannelState::is_local_only() {
+            return;
+        }
         if AuthStateProvider::as_ref(ctx).get().is_logged_in() {
             self.refresh_authed_models(scope, ctx);
         } else {
@@ -2333,6 +2460,8 @@ impl LLMPreferences {
             base_llm_for_terminal_view: HashMap::new(),
             computer_use_llm_for_terminal_view: HashMap::new(),
             custom_llms,
+            local_deepseek_llms: Vec::new(),
+            local_other_provider_llms: Vec::new(),
             custom_model_routers: Vec::new(),
             last_seen_chatgpt_subscription_connected: None,
         }
@@ -2376,9 +2505,10 @@ fn get_new_agent_mode_choices(
 /// Endpoints with empty URL or API key, and models with empty name or config_key, are
 /// skipped — they shouldn't surface in the picker until the user finishes configuring them.
 fn build_custom_llm_infos(endpoints: &[CustomEndpoint]) -> Vec<LLMInfo> {
+    let local_only = ChannelState::is_local_only();
     endpoints
         .iter()
-        .filter(|ep| !ep.url.trim().is_empty() && !ep.api_key.is_empty())
+        .filter(|ep| !ep.url.trim().is_empty() && (local_only || !ep.api_key.is_empty()))
         .flat_map(|endpoint| {
             endpoint
                 .models
@@ -2387,6 +2517,117 @@ fn build_custom_llm_infos(endpoints: &[CustomEndpoint]) -> Vec<LLMInfo> {
                 .map(move |model| custom_llm_info_from(endpoint, model))
         })
         .collect()
+}
+
+fn build_local_provider_llm_infos(keys: &ApiKeys) -> (Vec<LLMInfo>, Vec<LLMInfo>) {
+    let has_key = |key: &Option<String>| key.as_deref().is_some_and(|v| !v.trim().is_empty());
+    let mut deepseek = Vec::new();
+    if has_key(&keys.deepseek) {
+        deepseek.push(local_preset_llm_info(
+            "deepseek-chat",
+            "DeepSeek Chat",
+            "DeepSeek · https://api.deepseek.com",
+            LLMProvider::DeepSeek,
+            false,
+            Some(65_536),
+        ));
+        deepseek.push(local_preset_llm_info(
+            "deepseek-reasoner",
+            "DeepSeek Reasoner",
+            "DeepSeek · https://api.deepseek.com",
+            LLMProvider::DeepSeek,
+            false,
+            Some(65_536),
+        ));
+    }
+    let mut other = Vec::new();
+    if has_key(&keys.anthropic) {
+        other.push(local_preset_llm_info(
+            "claude-sonnet-4-5",
+            "Claude Sonnet 4.5",
+            "Anthropic · Direct API",
+            LLMProvider::Anthropic,
+            true,
+            Some(200_000),
+        ));
+        other.push(local_preset_llm_info(
+            "claude-opus-4-1",
+            "Claude Opus 4.1",
+            "Anthropic · Direct API",
+            LLMProvider::Anthropic,
+            true,
+            Some(200_000),
+        ));
+    }
+    if has_key(&keys.openai) {
+        other.push(local_preset_llm_info(
+            "gpt-5",
+            "GPT-5",
+            "OpenAI · Direct API",
+            LLMProvider::OpenAI,
+            true,
+            Some(128_000),
+        ));
+        other.push(local_preset_llm_info(
+            "gpt-4.1",
+            "GPT-4.1",
+            "OpenAI · Direct API",
+            LLMProvider::OpenAI,
+            true,
+            Some(128_000),
+        ));
+    }
+    if has_key(&keys.google) {
+        other.push(local_preset_llm_info(
+            "gemini-2.5-pro",
+            "Gemini 2.5 Pro",
+            "Google · OpenAI-compatible API",
+            LLMProvider::Google,
+            true,
+            Some(128_000),
+        ));
+        other.push(local_preset_llm_info(
+            "gemini-2.5-flash",
+            "Gemini 2.5 Flash",
+            "Google · OpenAI-compatible API",
+            LLMProvider::Google,
+            true,
+            Some(128_000),
+        ));
+    }
+    (deepseek, other)
+}
+
+fn local_preset_llm_info(
+    id: &str,
+    display_name: &str,
+    description: &str,
+    provider: LLMProvider,
+    vision_supported: bool,
+    context_window_limit: Option<u32>,
+) -> LLMInfo {
+    LLMInfo {
+        display_name: display_name.to_owned(),
+        base_model_name: display_name.to_owned(),
+        id: id.to_owned().into(),
+        reasoning_level: None,
+        usage_metadata: LLMUsageMetadata {
+            request_multiplier: 1,
+            credit_multiplier: None,
+        },
+        description: Some(description.to_owned()),
+        disable_reason: None,
+        vision_supported,
+        spec: None,
+        provider,
+        host_configs: HashMap::new(),
+        discount_percentage: None,
+        context_window: LLMContextWindow {
+            default_max: context_window_limit.unwrap_or(0),
+            max: context_window_limit.unwrap_or(0),
+            ..LLMContextWindow::default()
+        },
+    }
 }
 
 fn custom_llm_info_from(endpoint: &CustomEndpoint, model: &CustomEndpointModel) -> LLMInfo {
@@ -2402,12 +2643,16 @@ fn custom_llm_info_from(endpoint: &CustomEndpoint, model: &CustomEndpointModel) 
         },
         description: Some(format!("Custom · {}", endpoint.name)),
         disable_reason: None,
-        vision_supported: true,
+        vision_supported: model.vision_supported.unwrap_or(true),
         spec: None,
         provider: LLMProvider::Unknown,
         host_configs: HashMap::new(),
         discount_percentage: None,
-        context_window: LLMContextWindow::default(),
+        context_window: LLMContextWindow {
+            default_max: model.context_window.unwrap_or(0),
+            max: model.context_window.unwrap_or(0),
+            ..LLMContextWindow::default()
+        },
     }
 }
 

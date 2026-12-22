@@ -137,6 +137,7 @@ fn render_button(
     let is_button_disabled = matches!(
         prompt_alert_state,
         PromptAlertState::NoConnection
+            | PromptAlertState::NoPersonalModelConfigured
             | PromptAlertState::AnonymousUserRequestLimitHardGate
             | PromptAlertState::DelinquentDueToPaymentIssue
             | PromptAlertState::OveragesToggleableButNotEnabled

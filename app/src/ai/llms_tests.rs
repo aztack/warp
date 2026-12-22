@@ -324,6 +324,7 @@ fn model(name: &str, alias: Option<&str>, config_key: &str) -> CustomEndpointMod
         name: name.into(),
         alias: alias.map(|s| s.into()),
         config_key: config_key.into(),
+        ..Default::default()
     }
 }
 

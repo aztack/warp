@@ -7,6 +7,7 @@ use chrono::{DateTime, Local, Utc};
 use futures::channel::oneshot::{self, Receiver};
 use instant::Instant;
 use serde::{Deserialize, Serialize};
+use warp_core::channel::ChannelState;
 use warp_core::user_preferences::GetUserPreferences as _;
 use warp_errors::report_error;
 use warp_graphql::billing::BonusGrantType;
@@ -544,6 +545,9 @@ impl AIRequestUsageModel {
     /// Returns `true` if the user can start an interactive AI request.
     /// Prefers the server decision when present; otherwise uses the pre-fetch fallback.
     pub fn has_any_ai_remaining<S: TeamScope + ?Sized>(&self, scope: &S, ctx: &AppContext) -> bool {
+        if ChannelState::is_local_only() {
+            return Self::has_usable_member_byo_inference_path(scope, ctx);
+        }
         if let Some(availability) = self.server_availability.latest {
             return Self::server_availability_permits_ai(availability, scope, ctx);
         }
@@ -596,10 +600,12 @@ impl AIRequestUsageModel {
         }
         // `custom_endpoints()` is the resolved list request payloads already use, including
         // current-format definitions whose secrets are stored apart from `keys.custom_endpoints`.
-        let has_custom_endpoint_key = api_keys
-            .custom_endpoints()
-            .iter()
-            .any(|endpoint| !endpoint.api_key.trim().is_empty());
+        let has_custom_endpoint_key = api_keys.custom_endpoints().iter().any(|endpoint| {
+            !endpoint.api_key.trim().is_empty()
+                || (ChannelState::is_local_only()
+                    && !endpoint.url.trim().is_empty()
+                    && !endpoint.models.is_empty())
+        });
         user_workspaces.is_byo_endpoint_enabled(ctx)
             && user_workspaces.are_member_byo_endpoints_allowed(scope)
             && has_custom_endpoint_key
