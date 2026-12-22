@@ -7920,6 +7920,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "local_llm"
+version = "0.1.0"
+dependencies = [
+ "ai",
+ "anyhow",
+ "async-compat",
+ "async-stream",
+ "base64 0.22.1",
+ "bytes",
+ "futures",
+ "log",
+ "prost-types",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.17",
+ "tokio",
+ "url",
+ "uuid",
+ "warp_multi_agent_api",
+]
+
+[[package]]
 name = "locale_config"
 version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -15494,6 +15517,7 @@ dependencies = [
  "libsqlite3-sys",
  "line-ending",
  "local_control",
+ "local_llm",
  "log",
  "log-panics",
  "lsp",
