@@ -638,6 +638,9 @@ fn requires_post_onboarding_login(
     ai_enabled: bool,
     warp_drive_enabled: bool,
 ) -> bool {
+    if ChannelState::is_local_only() {
+        return false;
+    }
     !is_logged_in
         && (FeatureFlag::AccountFirstOnboarding.is_enabled() || ai_enabled || warp_drive_enabled)
 }
@@ -1928,7 +1931,7 @@ impl RootView {
             workspace_setting,
         };
 
-        let auth_onboarding_state = if auth_state.is_logged_in() {
+        let auth_onboarding_state = if auth_state.is_logged_in() || ChannelState::is_local_only() {
             AuthOnboardingState::Terminal(workspace_args.create_workspace(ctx))
         } else {
             cfg_if! {

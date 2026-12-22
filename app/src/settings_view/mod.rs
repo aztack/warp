@@ -338,6 +338,32 @@ use std::fmt::{self, Display};
 
 use crate::util::bindings::custom_tag_to_keystroke;
 
+fn is_cloud_only_section(section: SettingsSection) -> bool {
+    match section {
+        SettingsSection::Account
+        | SettingsSection::BillingAndUsage
+        | SettingsSection::Teams
+        | SettingsSection::WarpDrive
+        | SettingsSection::SharedBlocks
+        | SettingsSection::CodeIndexing
+        | SettingsSection::CloudEnvironments
+        | SettingsSection::WarpCloudAgentAPIKeys => true,
+        SettingsSection::About
+        | SettingsSection::Appearance
+        | SettingsSection::Features
+        | SettingsSection::Keybindings
+        | SettingsSection::Privacy
+        | SettingsSection::Scripting
+        | SettingsSection::Warpify
+        | SettingsSection::WarpAgent
+        | SettingsSection::AgentProfiles
+        | SettingsSection::AgentMCPServers
+        | SettingsSection::Knowledge
+        | SettingsSection::ThirdPartyCLIAgents
+        | SettingsSection::EditorAndCodeReview => false,
+    }
+}
+
 impl Display for SettingsSection {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -1448,6 +1474,11 @@ impl SettingsView {
             }
             other => other.unwrap_or_default(),
         };
+        let initial_page = if ChannelState::is_local_only() && is_cloud_only_section(initial_page) {
+            SettingsSection::WarpAgent
+        } else {
+            initial_page
+        };
 
         // Auto-expand the umbrella if the initial page is one of its subpages.
         for item in &mut nav_items {
@@ -2078,6 +2109,9 @@ impl SettingsView {
     }
 
     fn should_render_page(&self, settings_page: &SettingsPage, app: &AppContext) -> bool {
+        if ChannelState::is_local_only() && is_cloud_only_section(settings_page.section) {
+            return false;
+        }
         match &settings_page.view_handle {
             SettingsPageViewHandle::Main(v) => v.as_ref(app).should_render(app),
             SettingsPageViewHandle::Teams(v) => v.as_ref(app).should_render(app),

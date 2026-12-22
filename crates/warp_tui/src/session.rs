@@ -24,7 +24,7 @@ use warp::tui_export::{
     ServerApiProvider, ServerConversationToken, authenticate_then_execute,
 };
 use warp::{TuiLoginEvent, TuiLoginModel, TuiLoginPhase};
-use warp_core::channel::ChannelState;
+use warp_core::channel::{ChannelState, WarpCloudMode};
 use warp_core::telemetry::TelemetryEvent as _;
 use warp_errors::report_error;
 use warpui::SingletonEntity as _;
@@ -70,6 +70,10 @@ struct TuiArgs {
     /// API key for non-interactive authentication.
     #[arg(long, env = "WARP_API_KEY")]
     api_key: Option<String>,
+
+    /// Enable Warp cloud backend connectivity and account login on local-only builds.
+    #[arg(long = "warp-cloud", env = "WARP_CLOUD")]
+    warp_cloud: bool,
 
     /// Securely store a model-provider API key for Warp Agent CLI.
     #[arg(
@@ -216,6 +220,9 @@ pub fn run() -> Result<()> {
         }
         Err(error) => return Err(anyhow::Error::new(error)),
     };
+    if args.warp_cloud {
+        ChannelState::set_cloud_mode(WarpCloudMode::WarpCloud);
+    }
     if let Some(command) = args.command {
         return match command {
             TuiCommand::DumpSettingsSchema { output_path } => {
@@ -329,8 +336,11 @@ pub fn run() -> Result<()> {
     };
     let exit_summary = TuiExitSummaryHandle::default();
     let exit_summary_for_app = exit_summary.clone();
+    let api_key = (!ChannelState::is_local_only())
+        .then_some(args.api_key)
+        .flatten();
     let result = warp::run_tui(
-        args.api_key,
+        api_key,
         Box::new(move |ctx| {
             init(
                 resume_token,
@@ -447,26 +457,30 @@ fn init(
             });
             let orchestration = TuiOrchestrationModel::register(ctx);
             TuiSessions::wire_orchestration(&sessions, &orchestration, ctx);
-            let sessions_for_login = sessions.clone();
-            let root_for_login = root.clone();
-            let login_model = TuiLoginModel::handle(ctx);
-            ctx.subscribe_to_model(&login_model, move |_, event, ctx| match event {
-                TuiLoginEvent::PhaseChanged => {
-                    root_for_login.update(ctx, |root, ctx| {
-                        root.handle_login_phase_changed(ctx, copy_to_clipboard);
-                    });
-                }
-                TuiLoginEvent::LoggedIn => {
-                    ensure_terminal_session(&sessions_for_login, &root_for_login, ctx)
-                }
-                TuiLoginEvent::LoggedOut => {
-                    root_for_login.update(ctx, |root, ctx| root.show_auth(ctx));
-                    sessions_for_login.update(ctx, |sessions, ctx| sessions.clear(ctx));
-                }
-            });
-            if matches!(TuiLoginModel::as_ref(ctx).phase(), TuiLoginPhase::LoggedIn) {
-                // Already authenticated at mount: create the first session now.
+            if ChannelState::is_local_only() {
                 ensure_terminal_session(&sessions, &root, ctx);
+            } else {
+                let sessions_for_login = sessions.clone();
+                let root_for_login = root.clone();
+                let login_model = TuiLoginModel::handle(ctx);
+                ctx.subscribe_to_model(&login_model, move |_, event, ctx| match event {
+                    TuiLoginEvent::PhaseChanged => {
+                        root_for_login.update(ctx, |root, ctx| {
+                            root.handle_login_phase_changed(ctx, copy_to_clipboard);
+                        });
+                    }
+                    TuiLoginEvent::LoggedIn => {
+                        ensure_terminal_session(&sessions_for_login, &root_for_login, ctx)
+                    }
+                    TuiLoginEvent::LoggedOut => {
+                        root_for_login.update(ctx, |root, ctx| root.show_auth(ctx));
+                        sessions_for_login.update(ctx, |sessions, ctx| sessions.clear(ctx));
+                    }
+                });
+                if matches!(TuiLoginModel::as_ref(ctx).phase(), TuiLoginPhase::LoggedIn) {
+                    // Already authenticated at mount: create the first session now.
+                    ensure_terminal_session(&sessions, &root, ctx);
+                }
             }
         }
         Err(error) => handle_tui_driver_startup_error(error, ctx),

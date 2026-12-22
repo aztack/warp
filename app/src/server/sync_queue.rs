@@ -27,6 +27,7 @@ use derivative::Derivative;
 use http::StatusCode;
 use lazy_static::lazy_static;
 use uuid::Uuid;
+use warp_core::channel::ChannelState;
 use warp_errors::report_error;
 use warp_graphql::client::GraphQLError;
 use warp_graphql::scalars::time::ServerTimestamp;
@@ -390,6 +391,9 @@ impl SyncQueue {
     }
 
     pub fn start_dequeueing(&mut self, ctx: &mut ModelContext<Self>) {
+        if ChannelState::is_local_only() {
+            return;
+        }
         self.should_dequeue = true;
         self.dequeue(ctx)
     }
@@ -704,7 +708,7 @@ impl SyncQueue {
     fn dequeue(&mut self, ctx: &mut ModelContext<Self>) {
         // In some cases, we shouldn't dequeue any items, such as when we're offline
         // or when initial load was unsuccessful
-        if !self.should_dequeue {
+        if !self.should_dequeue || ChannelState::is_local_only() {
             return;
         }
         let object_client = self.object_client.clone();

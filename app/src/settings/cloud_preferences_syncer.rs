@@ -17,6 +17,7 @@ use lazy_static::lazy_static;
 use settings::manager::SettingsManager;
 use settings::{Setting as _, SyncToCloud};
 use warp_core::r#async::debounce;
+use warp_core::channel::ChannelState;
 use warp_core::execution_mode::AppExecutionMode;
 use warp_core::user_preferences::GetUserPreferences;
 use warp_errors::report_if_error;
@@ -99,7 +100,8 @@ pub fn initialize_cloud_preferences_syncer(
 
     // The settings surface decides whether this process participates in cloud
     // sync at all (e.g. the TUI keeps its config local).
-    let sync_enabled = settings::settings_mode().should_sync_to_cloud();
+    let sync_enabled =
+        settings::settings_mode().should_sync_to_cloud() && !ChannelState::is_local_only();
     CloudPreferencesSyncer::new(
         force_local_wins_on_startup,
         toml_file_path,
@@ -311,11 +313,20 @@ impl CloudPreferencesSyncer {
             },
         );
 
+        let local_only = ChannelState::is_local_only();
+        if local_only {
+            // Emit after construction completes so startup subscribers (e.g. legacy migrations)
+            // observe initial load completion without waiting on a cloud sync cycle.
+            ctx.spawn(async {}, |_, _, ctx| {
+                ctx.emit(CloudPreferencesSyncerEvent::InitialLoadCompleted);
+            });
+        }
+
         Self {
             update_tx,
             dirty_local_prefs: HashSet::new(),
             client_id_provider,
-            has_completed_initial_load: false,
+            has_completed_initial_load: local_only,
             force_local_wins_on_startup: false,
             toml_file_path,
             sync_enabled,

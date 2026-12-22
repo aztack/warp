@@ -225,7 +225,7 @@ use shellexpand::tilde;
 use terminal::input;
 use terminal::session_settings::SessionSettings;
 use url::Url;
-use warp_core::channel::ChannelState;
+use warp_core::channel::{ChannelState, WarpCloudMode};
 use warp_core::execution_mode::{AppExecutionMode, ExecutionMode};
 use warp_core::interval_timer::IntervalTimer;
 use warp_core::send_telemetry_from_app_ctx;
@@ -788,6 +788,9 @@ pub fn run() -> Result<()> {
 
     // Parse command-line arguments.
     let args = warp_cli::Args::from_env();
+    if args.warp_cloud() {
+        ChannelState::set_cloud_mode(WarpCloudMode::WarpCloud);
+    }
 
     // Server URL overrides are only honored on internal dev channels. Release channels silently
     // ignore `--server-root-url` / `--ws-server-url` / `--session-sharing-server-url` (and their
@@ -1074,6 +1077,9 @@ pub fn run_tui_worker_if_requested() -> Option<Result<()>> {
 
     features::init_feature_flags();
     let args = warp_cli::Args::from_env();
+    if args.warp_cloud() {
+        ChannelState::set_cloud_mode(WarpCloudMode::WarpCloud);
+    }
     let Some(warp_cli::Command::Worker(worker)) = args.command() else {
         return Some(Err(anyhow!(
             "Recognized a Warp worker invocation, but failed to parse its worker command"
@@ -2607,20 +2613,24 @@ pub(crate) fn initialize_app(
         });
     }
 
-    let startup_authentication = match launch_mode {
-        // CLI commands establish IAP access and refresh auth in their dispatch path so they can
-        // surface failures synchronously. Other interactive clients gate startup user authentication
-        // on IAP here, since the request itself calls the IAP-gated warp-server — except the TUI,
-        // which authenticates immediately and resolves IAP out of band (see
-        // `startup_auth_is_non_blocking`).
-        LaunchMode::CommandLine { .. } => None,
-        // Login-required TUI commands subscribe before starting authentication in their dispatch path.
-        LaunchMode::Tui {
-            entrypoint: TuiEntryPoint::CliCommand { .. },
-        } => None,
-        _ => pending_api_key
-            .map(StartupUserAuthentication::ApiKey)
-            .or_else(|| user_is_logged_in.then_some(StartupUserAuthentication::RefreshUser)),
+    let startup_authentication = if ChannelState::is_local_only() {
+        None
+    } else {
+        match launch_mode {
+            // CLI commands establish IAP access and refresh auth in their dispatch path so they can
+            // surface failures synchronously. Other interactive clients gate startup user authentication
+            // on IAP here, since the request itself calls the IAP-gated warp-server — except the TUI,
+            // which authenticates immediately and resolves IAP out of band (see
+            // `startup_auth_is_non_blocking`).
+            LaunchMode::CommandLine { .. } => None,
+            // Login-required TUI commands subscribe before starting authentication in their dispatch path.
+            LaunchMode::Tui {
+                entrypoint: TuiEntryPoint::CliCommand { .. },
+            } => None,
+            _ => pending_api_key
+                .map(StartupUserAuthentication::ApiKey)
+                .or_else(|| user_is_logged_in.then_some(StartupUserAuthentication::RefreshUser)),
+        }
     };
     if let Some(authentication) = startup_authentication {
         authenticate_user_after_iap_access(

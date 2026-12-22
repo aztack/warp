@@ -81,6 +81,7 @@ fn endpoint_definitions() -> CustomEndpointDefinitions {
                 name: format!("model-{index}"),
                 alias: None,
                 config_key: format!("config-{index}"),
+                ..Default::default()
             }],
         })
         .collect::<Vec<_>>();

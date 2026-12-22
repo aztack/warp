@@ -20,6 +20,7 @@ use telemetry::{
 };
 use url::Url;
 pub use user_info::{TuiUserInfoManager, TuiUserInfoManagerEvent, TuiUserInfoSnapshot};
+use warp_core::channel::ChannelState;
 use warp_core::telemetry::TelemetryEvent as _;
 use warp_server_auth::auth_state::{AuthState, AuthStateProvider};
 use warpui::{AppContext, Entity, SingletonEntity};
@@ -232,7 +233,7 @@ pub(crate) fn init(mount: TuiMountFn, ctx: &mut AppContext) {
     // welcome screen before explicitly starting browser authentication.
     mount(ctx);
 
-    if logged_in {
+    if logged_in || ChannelState::is_local_only() {
         activate_global_mcp_servers(ctx);
     }
 }
@@ -428,6 +429,9 @@ fn set_login_phase(ctx: &mut AppContext, phase: TuiLoginPhase) {
 }
 
 fn send_tui_onboarding_event(event: Option<TuiOnboardingTelemetryEvent>, ctx: &mut AppContext) {
+    if ChannelState::is_local_only() {
+        return;
+    }
     if let Some(event) = event {
         warp_core::send_telemetry_from_app_ctx!(event, ctx);
     }

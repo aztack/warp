@@ -22,6 +22,7 @@ use markdown_parser::{FormattedText, FormattedTextFragment, FormattedTextLine};
 use regex::Regex;
 use settings::{Setting, ToggleableSetting};
 use strum::IntoEnumIterator;
+use warp_core::channel::ChannelState;
 use warp_core::send_telemetry_from_ctx;
 use warp_core::ui::appearance::Appearance;
 use warp_core::ui::icons::Icon;
@@ -2110,6 +2111,10 @@ impl SettingsWidget for UsageWidget {
 
     fn search_terms(&self) -> &str {
         "a.i. ai usage limit plan"
+    }
+
+    fn should_render(&self, _app: &AppContext) -> bool {
+        !ChannelState::is_local_only()
     }
 
     fn render(

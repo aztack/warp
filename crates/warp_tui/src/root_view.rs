@@ -5,6 +5,7 @@ use std::time::Duration;
 use anyhow::Result;
 use warp::tui_export::{ServerId, TeamUpdateManager, UserWorkspaces};
 use warp::{TuiLoginModel, TuiLoginPhase};
+use warp_core::channel::ChannelState;
 use warp_core::user_preferences::GetUserPreferences as _;
 use warpui::SingletonEntity as _;
 use warpui_core::elements::MouseStateHandle;
@@ -85,7 +86,11 @@ impl RootTuiView {
             user_workspaces.register_window(window_id, team_uid, ctx);
         });
         Self {
-            state: RootTuiState::Auth,
+            state: if ChannelState::is_local_only() {
+                RootTuiState::Terminal
+            } else {
+                RootTuiState::Auth
+            },
             auth_animation_clock: AnimationClock::starting_at(Duration::ZERO),
             auth_animation_config: Arc::new(ZeroStateAnimationConfig::default()),
             welcome_login_mouse: MouseStateHandle::default(),
