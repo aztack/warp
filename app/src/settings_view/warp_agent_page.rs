@@ -991,8 +991,9 @@ impl WarpAgentPageView {
         });
         #[cfg(feature = "local_fs")]
         {
-            let is_enabled =
-                warp_features::FeatureFlag::CustomModelRouters.is_enabled() && is_any_ai_enabled;
+            let is_enabled = (warp_features::FeatureFlag::CustomModelRouters.is_enabled()
+                || ChannelState::is_local_only())
+                && is_any_ai_enabled;
             add_router_button.update(ctx, |button, ctx| {
                 button.set_disabled(!is_enabled, ctx);
             });
@@ -2291,6 +2292,7 @@ impl WarpAgentPageView {
         let ai_settings = AISettings::as_ref(ctx);
 
         let mut categories: Vec<Category<Self>> = Vec::new();
+        let local_only = ChannelState::is_local_only();
 
         if ai_settings
             .intelligent_autosuggestions_enabled_internal
@@ -2352,17 +2354,19 @@ impl WarpAgentPageView {
             ));
         }
 
-        categories.push(Category::new(
-            "Cloud Handoff",
-            vec![
-                Box::new(CloudHandoffWidget::default()),
-                Box::new(AutoHandoffOnSleepWidget::default()),
-                Box::new(AmpersandHandoffWidget::default()),
-            ],
-        ));
+        if !local_only {
+            categories.push(Category::new(
+                "Cloud Handoff",
+                vec![
+                    Box::new(CloudHandoffWidget::default()),
+                    Box::new(AutoHandoffOnSleepWidget::default()),
+                    Box::new(AmpersandHandoffWidget::default()),
+                ],
+            ));
+        }
 
         let page_view_handle = ctx.handle();
-        categories.push(Category::with_header(
+        let custom_inference_category = Category::with_header(
             CategoryHeader::new("Custom Inference").with_trailing_element(
                 move |view: &Self, _appearance, app| {
                     let workspaces = UserWorkspaces::as_ref(app);
@@ -2377,7 +2381,12 @@ impl WarpAgentPageView {
                 },
             ),
             vec![Box::new(ApiKeysWidget::new(ctx))],
-        ));
+        );
+        if local_only {
+            categories.insert(0, custom_inference_category);
+        } else {
+            categories.push(custom_inference_category);
+        }
 
         categories.push(Category::new(
             "AWS Bedrock",
@@ -2389,7 +2398,7 @@ impl WarpAgentPageView {
             vec![Box::new(GeminiEnterpriseWidget::new(ctx))],
         ));
 
-        if FeatureFlag::CustomModelRouters.is_enabled() {
+        if FeatureFlag::CustomModelRouters.is_enabled() || local_only {
             #[allow(clippy::vec_init_then_push)]
             let custom_router_widgets: Vec<Box<dyn SettingsWidget<View = Self>>> = {
                 let mut widgets: Vec<Box<dyn SettingsWidget<View = Self>>> = Vec::new();
@@ -3225,9 +3234,10 @@ fn render_global_ai_toggle(
     let is_ai_disabled_due_to_remote_session_org_policy =
         AISettings::as_ref(app).is_ai_disabled_due_to_remote_session_org_policy(app);
 
-    let is_anonymous = AuthStateProvider::as_ref(app)
-        .get()
-        .is_anonymous_or_logged_out();
+    let is_anonymous = !ChannelState::is_local_only()
+        && AuthStateProvider::as_ref(app)
+            .get()
+            .is_anonymous_or_logged_out();
 
     let mut row = Flex::row().with_cross_axis_alignment(CrossAxisAlignment::Center);
 
@@ -5466,15 +5476,21 @@ impl ApiKeysWidget {
         };
 
         if show_provider_keys {
-            add_paragraph(vec![FormattedTextFragment::plain_text(
-                "Use your own API keys from model providers for Warp Agent. API keys are used to make requests to your chosen model provider. Using auto models or models you do not have available API keys for will consume Warp credits.",
-            )]);
+            let copy = if ChannelState::is_local_only() {
+                "Configure your personal model provider API keys (DeepSeek, OpenAI, Anthropic, Google, Grok) for Warp Agent. Requests are sent directly from this device to your chosen provider."
+            } else {
+                "Use your own API keys from model providers for Warp Agent. API keys are used to make requests to your chosen model provider. Using auto models or models you do not have available API keys for will consume Warp credits."
+            };
+            add_paragraph(vec![FormattedTextFragment::plain_text(copy)]);
         }
 
         if show_custom_endpoints {
-            add_paragraph(vec![FormattedTextFragment::plain_text(
-                "Add custom endpoints to use third-party models. Custom endpoints must support OpenAI Chat Completions, OpenAI Responses, or Anthropic Messages.",
-            )]);
+            let copy = if ChannelState::is_local_only() {
+                "Add custom endpoints for third-party relays or local gateways (Ollama, LM Studio, vLLM). Endpoints can use OpenAI Chat Completions, OpenAI Responses, or Anthropic Messages."
+            } else {
+                "Add custom endpoints to use third-party models. Custom endpoints must support OpenAI Chat Completions, OpenAI Responses, or Anthropic Messages."
+            };
+            add_paragraph(vec![FormattedTextFragment::plain_text(copy)]);
         }
 
         if show_provider_keys || show_custom_endpoints {
@@ -5915,7 +5931,7 @@ impl SettingsWidget for ApiKeysWidget {
     type View = WarpAgentPageView;
 
     fn search_terms(&self) -> &str {
-        "api keys bring your own byo openai anthropic google claude gemini gpt custom inference endpoint grok supergrok xai chatgpt subscription plan"
+        "api keys bring your own byo deepseek openai anthropic google claude gemini gpt custom inference endpoint relay ollama lm studio local gateway grok supergrok xai chatgpt subscription plan"
     }
 
     fn should_render(&self, app: &AppContext) -> bool {
@@ -6007,7 +6023,10 @@ impl SettingsWidget for ApiKeysWidget {
         }
 
         // Entrypoint for connecting a SuperGrok (xAI) subscription via OAuth.
-        if FeatureFlag::SuperGrok.is_enabled() && show_provider_keys {
+        if !ChannelState::is_local_only()
+            && FeatureFlag::SuperGrok.is_enabled()
+            && show_provider_keys
+        {
             #[cfg(not(target_family = "wasm"))]
             let grok_oauth_phase = view
                 .grok_oauth_attempt
@@ -6036,7 +6055,10 @@ impl SettingsWidget for ApiKeysWidget {
             }
         }
 
-        if FeatureFlag::ChatGPTSubscription.is_enabled() && show_provider_keys {
+        if !ChannelState::is_local_only()
+            && FeatureFlag::ChatGPTSubscription.is_enabled()
+            && show_provider_keys
+        {
             column.add_child(
                 Container::new(self.render_chatgpt_subscription_row(
                     appearance,
@@ -6049,7 +6071,7 @@ impl SettingsWidget for ApiKeysWidget {
         }
 
         // Warp credit fallback applies to member-provided API keys, not custom endpoints.
-        if is_byo_enabled && show_provider_keys {
+        if !ChannelState::is_local_only() && is_byo_enabled && show_provider_keys {
             column.add_child(
                 Container::new(self.render_warp_credit_fallback_toggle(view, app))
                     .with_margin_top(16.)
@@ -6088,7 +6110,8 @@ impl SettingsWidget for ApiKeysWidget {
                         )]
                     }
                 }
-            } else if FeatureFlag::SoloUserByok.is_enabled()
+            } else if !ChannelState::is_local_only()
+                && FeatureFlag::SoloUserByok.is_enabled()
                 && auth_state.is_anonymous_or_logged_out()
             {
                 vec![

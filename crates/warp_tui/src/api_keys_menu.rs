@@ -2,11 +2,15 @@
 
 use ::settings::ToggleableSetting as _;
 use ai::LLMProvider;
-use ai::api_keys::{ApiKeyManager, ApiKeyManagerEvent, CustomEndpointId};
+use ai::api_keys::{
+    ApiKeyManager, ApiKeyManagerEvent, CustomEndpointId, CustomEndpointParams,
+    CustomEndpointSchema, validate_custom_endpoint_url,
+};
 use ai::grok_subscription::oauth::OauthAttempt;
 use warp::editor::{CodeEditorModel, CodeEditorModelEvent};
 use warp::settings::{AISettings, AISettingsChangedEvent};
 use warp::tui_export::{TeamContextResolver, UserWorkspaces};
+use warp_core::channel::ChannelState;
 use warp_editor::model::CoreEditorModel;
 use warp_features::FeatureFlag;
 use warpui::SingletonEntity as _;
@@ -31,8 +35,26 @@ credits. Warp will prioritize using your API keys over Warp credits.";
 enum TuiApiKeysRowKind {
     Provider(LLMProvider),
     CustomEndpoint(CustomEndpointId),
+    AddCustomEndpoint,
     CustomEndpointConfigurationError,
     WarpCreditFallbackSetting,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AddEndpointStep {
+    Name,
+    BaseUrl,
+    Schema,
+    ApiKey,
+    Models,
+}
+
+#[derive(Debug, Clone, Default)]
+struct AddEndpointDraft {
+    name: String,
+    url: String,
+    schema: CustomEndpointSchema,
+    api_key: String,
 }
 #[derive(Debug, Clone)]
 struct TuiApiKeysRow {
@@ -58,6 +80,11 @@ enum TuiApiKeysMenuState {
         name: String,
         error: Option<String>,
     },
+    AddingCustomEndpoint {
+        step: AddEndpointStep,
+        draft: AddEndpointDraft,
+        error: Option<String>,
+    },
     ConnectingGrok {
         controller: ModelHandle<TuiGrokOAuthController>,
     },
@@ -66,9 +93,11 @@ enum TuiApiKeysMenuState {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum TuiApiKeysFooter {
     ProviderList { can_clear: bool },
+    AddCustomEndpointRow,
     WarpCreditFallback,
     EditingProvider(LLMProvider),
     EditingCustomEndpoint(String),
+    AddingCustomEndpoint(AddEndpointStep),
     ConnectingGrok,
 }
 
@@ -103,7 +132,8 @@ impl TuiApiKeysMenuModel {
                         ctx.emit(TuiApiKeysMenuEvent);
                     }
                 }
-                TuiApiKeysMenuState::EditingCustomEndpoint { error, .. } => {
+                TuiApiKeysMenuState::EditingCustomEndpoint { error, .. }
+                | TuiApiKeysMenuState::AddingCustomEndpoint { error, .. } => {
                     if error.take().is_some() {
                         ctx.emit(TuiApiKeysMenuEvent);
                     }
@@ -221,6 +251,7 @@ impl TuiApiKeysMenuModel {
             TuiApiKeysMenuState::Browsing { .. } => self.close(ctx),
             TuiApiKeysMenuState::EditingProvider { .. }
             | TuiApiKeysMenuState::EditingCustomEndpoint { .. }
+            | TuiApiKeysMenuState::AddingCustomEndpoint { .. }
             | TuiApiKeysMenuState::ConnectingGrok { .. } => self.transition_to_browsing(ctx),
         }
     }
@@ -235,7 +266,13 @@ impl TuiApiKeysMenuModel {
             | TuiApiKeysMenuState::EditingCustomEndpoint { .. } => {
                 TuiInlineMenuInputOwnership::InlineMenuMasked
             }
-            TuiApiKeysMenuState::Browsing { .. } | TuiApiKeysMenuState::ConnectingGrok { .. } => {
+            TuiApiKeysMenuState::AddingCustomEndpoint {
+                step: AddEndpointStep::ApiKey,
+                ..
+            } => TuiInlineMenuInputOwnership::InlineMenuMasked,
+            TuiApiKeysMenuState::AddingCustomEndpoint { .. }
+            | TuiApiKeysMenuState::Browsing { .. }
+            | TuiApiKeysMenuState::ConnectingGrok { .. } => {
                 TuiInlineMenuInputOwnership::InlineMenuPlainText
             }
             TuiApiKeysMenuState::Closed => TuiInlineMenuInputOwnership::Composer,
@@ -248,6 +285,7 @@ impl TuiApiKeysMenuModel {
                 self.state,
                 TuiApiKeysMenuState::EditingProvider { .. }
                     | TuiApiKeysMenuState::EditingCustomEndpoint { .. }
+                    | TuiApiKeysMenuState::AddingCustomEndpoint { .. }
                     | TuiApiKeysMenuState::ConnectingGrok { .. }
             )
     }
@@ -269,6 +307,9 @@ impl TuiApiKeysMenuModel {
                     Some(TuiApiKeysRowKind::CustomEndpoint(id)) => TuiApiKeysFooter::ProviderList {
                         can_clear: custom_endpoint_connected(&id, ctx),
                     },
+                    Some(TuiApiKeysRowKind::AddCustomEndpoint) => {
+                        TuiApiKeysFooter::AddCustomEndpointRow
+                    }
                     Some(TuiApiKeysRowKind::CustomEndpointConfigurationError) => {
                         TuiApiKeysFooter::ProviderList { can_clear: false }
                     }
@@ -280,6 +321,9 @@ impl TuiApiKeysMenuModel {
             }
             TuiApiKeysMenuState::EditingCustomEndpoint { name, .. } => {
                 Some(TuiApiKeysFooter::EditingCustomEndpoint(name.clone()))
+            }
+            TuiApiKeysMenuState::AddingCustomEndpoint { step, .. } => {
+                Some(TuiApiKeysFooter::AddingCustomEndpoint(*step))
             }
             TuiApiKeysMenuState::ConnectingGrok { .. } => Some(TuiApiKeysFooter::ConnectingGrok),
         }
@@ -295,6 +339,7 @@ impl TuiApiKeysMenuModel {
                     Some(TuiApiKeysRowKind::CustomEndpoint(id)) => {
                         custom_endpoint_connected(&id, ctx)
                     }
+                    Some(TuiApiKeysRowKind::AddCustomEndpoint) => false,
                     Some(TuiApiKeysRowKind::CustomEndpointConfigurationError) => false,
                     Some(TuiApiKeysRowKind::WarpCreditFallbackSetting) | None => false,
                 }
@@ -302,6 +347,7 @@ impl TuiApiKeysMenuModel {
             TuiApiKeysMenuState::Closed
             | TuiApiKeysMenuState::EditingProvider { .. }
             | TuiApiKeysMenuState::EditingCustomEndpoint { .. }
+            | TuiApiKeysMenuState::AddingCustomEndpoint { .. }
             | TuiApiKeysMenuState::ConnectingGrok { .. } => false,
         }
     }
@@ -313,7 +359,8 @@ impl TuiApiKeysMenuModel {
                     Some(kind @ TuiApiKeysRowKind::Provider(_))
                     | Some(kind @ TuiApiKeysRowKind::CustomEndpoint(_)) => kind,
                     Some(
-                        TuiApiKeysRowKind::CustomEndpointConfigurationError
+                        TuiApiKeysRowKind::AddCustomEndpoint
+                        | TuiApiKeysRowKind::CustomEndpointConfigurationError
                         | TuiApiKeysRowKind::WarpCreditFallbackSetting,
                     )
                     | None => return,
@@ -322,6 +369,7 @@ impl TuiApiKeysMenuModel {
             TuiApiKeysMenuState::Closed
             | TuiApiKeysMenuState::EditingProvider { .. }
             | TuiApiKeysMenuState::EditingCustomEndpoint { .. }
+            | TuiApiKeysMenuState::AddingCustomEndpoint { .. }
             | TuiApiKeysMenuState::ConnectingGrok { .. } => return,
         };
         let result = match kind {
@@ -339,7 +387,8 @@ impl TuiApiKeysMenuModel {
                 .update(ctx, |manager, ctx| {
                     manager.persist_custom_endpoint_key(id, None, ctx)
                 }),
-            TuiApiKeysRowKind::CustomEndpointConfigurationError
+            TuiApiKeysRowKind::AddCustomEndpoint
+            | TuiApiKeysRowKind::CustomEndpointConfigurationError
             | TuiApiKeysRowKind::WarpCreditFallbackSetting => return,
         };
         match result {
@@ -398,6 +447,7 @@ impl TuiApiKeysMenuModel {
                 match kind {
                     TuiApiKeysRowKind::Provider(provider) => self.edit_provider(provider, ctx),
                     TuiApiKeysRowKind::CustomEndpoint(id) => self.edit_custom_endpoint(id, ctx),
+                    TuiApiKeysRowKind::AddCustomEndpoint => self.start_add_custom_endpoint(ctx),
                     TuiApiKeysRowKind::CustomEndpointConfigurationError => {}
                     TuiApiKeysRowKind::WarpCreditFallbackSetting => self.toggle_fallback(ctx),
                 }
@@ -408,6 +458,9 @@ impl TuiApiKeysMenuModel {
             }
             TuiApiKeysMenuState::EditingCustomEndpoint { id, .. } => {
                 self.save_custom_endpoint(id.clone(), ctx);
+            }
+            TuiApiKeysMenuState::AddingCustomEndpoint { .. } => {
+                self.advance_add_custom_endpoint(ctx);
             }
             TuiApiKeysMenuState::ConnectingGrok { controller } => {
                 let controller = controller.clone();
@@ -472,9 +525,44 @@ impl TuiApiKeysMenuModel {
                     status: error.clone().map(TuiInlineMenuStatus::Empty),
                 })
             }
+            TuiApiKeysMenuState::AddingCustomEndpoint { step, error, .. } => {
+                let prompt = match step {
+                    AddEndpointStep::Name => {
+                        "Add custom endpoint (1/5): Name (e.g. Relay or Ollama)"
+                    }
+                    AddEndpointStep::BaseUrl => {
+                        "Add custom endpoint (2/5): Base URL (e.g. https://relay/v1 or http://localhost:11434/v1)"
+                    }
+                    AddEndpointStep::Schema => {
+                        "Add custom endpoint (3/5): Schema [openai | anthropic | responses] (Enter = openai)"
+                    }
+                    AddEndpointStep::ApiKey => {
+                        "Add custom endpoint (4/5): API key (optional for local gateways, Enter to skip)"
+                    }
+                    AddEndpointStep::Models => {
+                        "Add custom endpoint (5/5): Model IDs (comma-separated, e.g. deepseek-chat,qwen2.5-coder)"
+                    }
+                };
+                Some(TuiInlineMenuSnapshot {
+                    header: Some(TuiInlineMenuHeader {
+                        title: Some(prompt.to_owned()),
+                        tabs: Vec::new(),
+                    }),
+                    rows: Vec::new(),
+                    selected_index: None,
+                    scroll_offset: 0,
+                    scroll_anchor: TuiInlineMenuScrollAnchor::Selection,
+                    max_visible_rows: MAX_VISIBLE_ROWS,
+                    status: error.clone().map(TuiInlineMenuStatus::Empty),
+                })
+            }
             TuiApiKeysMenuState::ConnectingGrok { controller } => {
                 let error = controller.as_ref(ctx).error().map(ToOwned::to_owned);
-                let rows = all_rows(ctx)
+                let raw_rows = all_rows(ctx);
+                let grok_index = raw_rows
+                    .iter()
+                    .position(|row| row.kind == TuiApiKeysRowKind::Provider(LLMProvider::Xai));
+                let rows = raw_rows
                     .into_iter()
                     .map(|row| self.snapshot_row(&row, ctx, true))
                     .collect();
@@ -484,7 +572,7 @@ impl TuiApiKeysMenuModel {
                         tabs: Vec::new(),
                     }),
                     rows,
-                    selected_index: Some(3),
+                    selected_index: grok_index,
                     scroll_offset: 0,
                     scroll_anchor: TuiInlineMenuScrollAnchor::Selection,
                     max_visible_rows: MAX_VISIBLE_ROWS,
@@ -524,6 +612,8 @@ impl TuiApiKeysMenuModel {
             TuiApiKeysRowKind::CustomEndpoint(id) => {
                 let suffix = if custom_endpoint_connected(id, ctx) {
                     "(Connected)"
+                } else if ChannelState::is_local_only() {
+                    "(Keyless)"
                 } else {
                     "(Not connected)"
                 };
@@ -533,6 +623,11 @@ impl TuiApiKeysMenuModel {
                     !connecting_grok,
                 )
             }
+            TuiApiKeysRowKind::AddCustomEndpoint => (
+                Some("Configure a third-party relay or local LLM gateway".to_owned()),
+                None,
+                !connecting_grok,
+            ),
             TuiApiKeysRowKind::WarpCreditFallbackSetting => (
                 Some(FALLBACK_DESCRIPTION.to_owned()),
                 Some(format!(
@@ -640,6 +735,118 @@ impl TuiApiKeysMenuModel {
         }
     }
 
+    fn start_add_custom_endpoint(&mut self, ctx: &mut ModelContext<Self>) {
+        self.clear_input(ctx);
+        self.state = TuiApiKeysMenuState::AddingCustomEndpoint {
+            step: AddEndpointStep::Name,
+            draft: AddEndpointDraft::default(),
+            error: None,
+        };
+        ctx.emit(TuiApiKeysMenuEvent);
+    }
+
+    fn advance_add_custom_endpoint(&mut self, ctx: &mut ModelContext<Self>) {
+        let raw = input_text(&self.input_editor, ctx);
+        let trimmed = raw.trim();
+        let TuiApiKeysMenuState::AddingCustomEndpoint { step, draft, error } = &mut self.state
+        else {
+            return;
+        };
+        match step {
+            AddEndpointStep::Name => {
+                if trimmed.is_empty() {
+                    *error = Some("Endpoint name cannot be empty.".to_owned());
+                    ctx.emit(TuiApiKeysMenuEvent);
+                    return;
+                }
+                draft.name = trimmed.to_owned();
+                *step = AddEndpointStep::BaseUrl;
+                *error = None;
+                self.clear_input(ctx);
+                ctx.emit(TuiApiKeysMenuEvent);
+            }
+            AddEndpointStep::BaseUrl => {
+                if let Err(msg) = validate_custom_endpoint_url(trimmed) {
+                    *error = Some(msg.to_owned());
+                    ctx.emit(TuiApiKeysMenuEvent);
+                    return;
+                }
+                draft.url = trimmed.to_owned();
+                *step = AddEndpointStep::Schema;
+                *error = None;
+                self.clear_input(ctx);
+                ctx.emit(TuiApiKeysMenuEvent);
+            }
+            AddEndpointStep::Schema => {
+                let schema = match trimmed.to_ascii_lowercase().as_str() {
+                    "" | "openai" | "chat" | "openai_chat_completions" => {
+                        CustomEndpointSchema::OpenaiChatCompletions
+                    }
+                    "anthropic" | "claude" | "anthropic_messages" => {
+                        CustomEndpointSchema::AnthropicMessages
+                    }
+                    "responses" | "openai_responses" => CustomEndpointSchema::OpenaiResponses,
+                    _ => {
+                        *error = Some(
+                            "Schema must be one of: openai, anthropic, responses (or empty for openai)."
+                                .to_owned(),
+                        );
+                        ctx.emit(TuiApiKeysMenuEvent);
+                        return;
+                    }
+                };
+                draft.schema = schema;
+                *step = AddEndpointStep::ApiKey;
+                *error = None;
+                self.clear_input(ctx);
+                ctx.emit(TuiApiKeysMenuEvent);
+            }
+            AddEndpointStep::ApiKey => {
+                if !ChannelState::is_local_only() && trimmed.is_empty() {
+                    *error = Some("API key cannot be empty in Warp cloud mode.".to_owned());
+                    ctx.emit(TuiApiKeysMenuEvent);
+                    return;
+                }
+                draft.api_key = trimmed.to_owned();
+                *step = AddEndpointStep::Models;
+                *error = None;
+                self.clear_input(ctx);
+                ctx.emit(TuiApiKeysMenuEvent);
+            }
+            AddEndpointStep::Models => {
+                let models: Vec<(String, Option<String>, Option<String>)> = trimmed
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|name| !name.is_empty())
+                    .map(|name| (name.to_owned(), None, None))
+                    .collect();
+                if models.is_empty() {
+                    *error = Some("Enter at least one model ID.".to_owned());
+                    ctx.emit(TuiApiKeysMenuEvent);
+                    return;
+                }
+                let params = CustomEndpointParams {
+                    name: draft.name.clone(),
+                    url: draft.url.clone(),
+                    api_key: draft.api_key.clone(),
+                    models,
+                    schema: draft.schema,
+                };
+                match warp::tui_export::add_custom_endpoint(params, ctx) {
+                    Ok(_) => self.transition_to_browsing(ctx),
+                    Err(err) => {
+                        if let TuiApiKeysMenuState::AddingCustomEndpoint { error, .. } =
+                            &mut self.state
+                        {
+                            *error = Some(format!("Failed to save endpoint: {err}"));
+                        }
+                        ctx.emit(TuiApiKeysMenuEvent);
+                    }
+                }
+            }
+        }
+    }
+
     fn toggle_fallback(&mut self, ctx: &mut ModelContext<Self>) {
         let result = AISettings::handle(ctx).update(ctx, |settings, ctx| {
             settings
@@ -686,7 +893,8 @@ impl TuiApiKeysMenuModel {
             TuiApiKeysMenuState::Closed
             | TuiApiKeysMenuState::Browsing { .. }
             | TuiApiKeysMenuState::EditingProvider { .. }
-            | TuiApiKeysMenuState::EditingCustomEndpoint { .. } => None,
+            | TuiApiKeysMenuState::EditingCustomEndpoint { .. }
+            | TuiApiKeysMenuState::AddingCustomEndpoint { .. } => None,
         };
         self.state = TuiApiKeysMenuState::Closed;
         if let Some(controller) = grok_controller
@@ -749,7 +957,13 @@ fn custom_endpoint_connected(id: &CustomEndpointId, ctx: &AppContext) -> bool {
 }
 
 fn all_rows(ctx: &AppContext) -> Vec<TuiApiKeysRow> {
+    let local_only = ChannelState::is_local_only();
     let mut rows = vec![
+        TuiApiKeysRow {
+            kind: TuiApiKeysRowKind::Provider(LLMProvider::DeepSeek),
+            title: "DeepSeek API key".to_owned(),
+            is_selectable: true,
+        },
         TuiApiKeysRow {
             kind: TuiApiKeysRowKind::Provider(LLMProvider::Anthropic),
             title: "Anthropic API key".to_owned(),
@@ -765,12 +979,14 @@ fn all_rows(ctx: &AppContext) -> Vec<TuiApiKeysRow> {
             title: "OpenAI API key".to_owned(),
             is_selectable: true,
         },
-        TuiApiKeysRow {
+    ];
+    if !local_only {
+        rows.push(TuiApiKeysRow {
             kind: TuiApiKeysRowKind::Provider(LLMProvider::Xai),
             title: "X premium or SuperGrok subscription".to_owned(),
             is_selectable: true,
-        },
-    ];
+        });
+    }
     let manager = ApiKeyManager::as_ref(ctx);
     if !manager.custom_endpoint_settings_valid() {
         rows.push(TuiApiKeysRow {
@@ -792,11 +1008,19 @@ fn all_rows(ctx: &AppContext) -> Vec<TuiApiKeysRow> {
         endpoint_rows.sort_by_key(|row| row.title.to_ascii_lowercase());
         rows.extend(endpoint_rows);
     }
-    rows.push(TuiApiKeysRow {
-        kind: TuiApiKeysRowKind::WarpCreditFallbackSetting,
-        title: "Warp credit fallback".to_owned(),
-        is_selectable: true,
-    });
+    if local_only {
+        rows.push(TuiApiKeysRow {
+            kind: TuiApiKeysRowKind::AddCustomEndpoint,
+            title: "+ Add custom endpoint".to_owned(),
+            is_selectable: true,
+        });
+    } else {
+        rows.push(TuiApiKeysRow {
+            kind: TuiApiKeysRowKind::WarpCreditFallbackSetting,
+            title: "Warp credit fallback".to_owned(),
+            is_selectable: true,
+        });
+    }
     rows
 }
 /// Returns whether the provider has a configured API key or connected subscription.
@@ -847,6 +1071,12 @@ pub(crate) fn render_api_keys_footer(
             ]);
             spans
         }
+        TuiApiKeysFooter::AddCustomEndpointRow => vec![
+            ("enter".to_owned(), key),
+            (" to add custom endpoint | ".to_owned(), muted),
+            ("esc".to_owned(), key),
+            (" to close menu".to_owned(), muted),
+        ],
         TuiApiKeysFooter::WarpCreditFallback => vec![
             ("enter".to_owned(), key),
             (" to toggle warp credit fallback | ".to_owned(), muted),
@@ -872,6 +1102,23 @@ pub(crate) fn render_api_keys_footer(
             ("esc".to_owned(), key),
             (" to cancel".to_owned(), muted),
         ],
+        TuiApiKeysFooter::AddingCustomEndpoint(step) => {
+            let label = match step {
+                AddEndpointStep::Name => "Endpoint name",
+                AddEndpointStep::BaseUrl => "Base URL",
+                AddEndpointStep::Schema => "API schema",
+                AddEndpointStep::ApiKey => "API key (optional)",
+                AddEndpointStep::Models => "Model IDs",
+            };
+            vec![
+                (label.to_owned(), accent),
+                (" | ".to_owned(), muted),
+                ("enter".to_owned(), key),
+                (" to continue | ".to_owned(), muted),
+                ("esc".to_owned(), key),
+                (" to cancel".to_owned(), muted),
+            ]
+        }
         TuiApiKeysFooter::ConnectingGrok => vec![
             ("Connect X premium/SuperGrok".to_owned(), accent),
             (" | ".to_owned(), muted),

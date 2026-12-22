@@ -363,3 +363,11 @@ pub fn agent_conversations_cloud_metadata_load_failed(app: &warpui::AppContext) 
 pub fn mcp_server_name_for_id(uuid: &uuid::Uuid, app: &warpui::AppContext) -> Option<String> {
     crate::ai::mcp::TemplatableMCPServerManager::get_mcp_name(uuid, app)
 }
+
+/// Adds a custom LLM endpoint definition to `settings.toml` and stores its optional API key.
+pub fn add_custom_endpoint(
+    params: ::ai::api_keys::CustomEndpointParams,
+    ctx: &mut warpui::AppContext,
+) -> anyhow::Result<usize> {
+    crate::ai::custom_endpoints::add(params, ctx)
+}

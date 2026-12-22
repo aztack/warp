@@ -1,4 +1,7 @@
-use ::ai::api_keys::{CustomEndpoint, CustomEndpointSchema, validate_custom_endpoint_url};
+use ::ai::api_keys::{
+    CustomEndpoint, CustomEndpointSchema, normalize_models_list_url, validate_custom_endpoint_url,
+};
+use warp_core::channel::ChannelState;
 use warp_core::ui::appearance::{Appearance, AppearanceEvent};
 use warp_core::ui::icons::Icon;
 use warp_editor::editor::NavigationKey;
@@ -69,6 +72,80 @@ pub enum CustomEndpointModalEvent {
     },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EndpointPreset {
+    DeepSeek,
+    OpenAiRelay,
+    AnthropicRelay,
+    Ollama,
+    LmStudio,
+}
+
+impl EndpointPreset {
+    const ALL: [Self; 5] = [
+        Self::DeepSeek,
+        Self::OpenAiRelay,
+        Self::AnthropicRelay,
+        Self::Ollama,
+        Self::LmStudio,
+    ];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::DeepSeek => "DeepSeek",
+            Self::OpenAiRelay => "OpenAI Relay",
+            Self::AnthropicRelay => "Anthropic Relay",
+            Self::Ollama => "Ollama",
+            Self::LmStudio => "LM Studio",
+        }
+    }
+
+    fn defaults(
+        self,
+    ) -> (
+        &'static str,
+        &'static str,
+        CustomEndpointSchema,
+        &'static [(&'static str, &'static str)],
+    ) {
+        match self {
+            Self::DeepSeek => (
+                "DeepSeek",
+                "https://api.deepseek.com/v1",
+                CustomEndpointSchema::OpenaiChatCompletions,
+                &[
+                    ("deepseek-chat", "DeepSeek Chat"),
+                    ("deepseek-reasoner", "DeepSeek Reasoner"),
+                ],
+            ),
+            Self::OpenAiRelay => (
+                "Relay (OpenAI)",
+                "https://your-relay.example.com/v1",
+                CustomEndpointSchema::OpenaiChatCompletions,
+                &[],
+            ),
+            Self::AnthropicRelay => (
+                "Relay (Anthropic)",
+                "https://your-relay.example.com",
+                CustomEndpointSchema::AnthropicMessages,
+                &[],
+            ),
+            Self::Ollama => (
+                "Ollama",
+                "http://localhost:11434/v1",
+                CustomEndpointSchema::OpenaiChatCompletions,
+                &[],
+            ),
+            Self::LmStudio => (
+                "LM Studio",
+                "http://localhost:1234/v1",
+                CustomEndpointSchema::OpenaiChatCompletions,
+                &[],
+            ),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CustomEndpointModalAction {
     Cancel,
@@ -77,6 +154,8 @@ pub enum CustomEndpointModalAction {
     RemoveModel(usize),
     RemoveEndpoint,
     SetSchema(CustomEndpointSchema),
+    ApplyPreset(EndpointPreset),
+    FetchModels,
 }
 
 struct ModelRow {
@@ -96,6 +175,10 @@ pub struct CustomEndpointModal {
     cancel_button_mouse_state: MouseStateHandle,
     save_button_mouse_state: MouseStateHandle,
     add_model_button_mouse_state: MouseStateHandle,
+    fetch_models_button_mouse_state: MouseStateHandle,
+    preset_button_mouse_states: [MouseStateHandle; 5],
+    fetch_models_in_flight: bool,
+    fetch_models_status: Option<(String, bool)>,
     remove_endpoint_button: ViewHandle<ActionButton>,
     editing_index: Option<usize>,
     url_has_error: bool,
@@ -151,7 +234,14 @@ impl CustomEndpointModal {
                 ..Default::default()
             };
             let mut editor = EditorView::single_line(options, ctx);
-            editor.set_placeholder_text("Please include 'https://'", ctx);
+            editor.set_placeholder_text(
+                if ChannelState::is_local_only() {
+                    "e.g., https://relay.example.com/v1 or http://localhost:11434/v1"
+                } else {
+                    "Please include 'https://'"
+                },
+                ctx,
+            );
             if let Some(ep) = endpoint {
                 editor.set_buffer_text(&ep.url, ctx);
             }
@@ -276,6 +366,10 @@ impl CustomEndpointModal {
             cancel_button_mouse_state: Default::default(),
             save_button_mouse_state: Default::default(),
             add_model_button_mouse_state: Default::default(),
+            fetch_models_button_mouse_state: Default::default(),
+            preset_button_mouse_states: Default::default(),
+            fetch_models_in_flight: false,
+            fetch_models_status: None,
             remove_endpoint_button,
             editing_index,
             url_has_error,
@@ -346,6 +440,8 @@ impl CustomEndpointModal {
         ctx: &mut ViewContext<Self>,
     ) {
         self.editing_index = editing_index;
+        self.fetch_models_in_flight = false;
+        self.fetch_models_status = None;
         self.scroll_state = Default::default();
         self.endpoint_name_editor.update(ctx, |editor, ctx| {
             editor.set_buffer_text(endpoint.map(|e| e.name.as_str()).unwrap_or(""), ctx);
@@ -514,6 +610,148 @@ impl CustomEndpointModal {
 
     fn cancel(&mut self, ctx: &mut ViewContext<Self>) {
         ctx.emit(CustomEndpointModalEvent::Close);
+    }
+
+    fn apply_preset(&mut self, preset: EndpointPreset, ctx: &mut ViewContext<Self>) {
+        let (name, url, schema, preset_models) = preset.defaults();
+        self.endpoint_name_editor.update(ctx, |editor, ctx| {
+            editor.set_buffer_text(name, ctx);
+        });
+        self.endpoint_url_editor.update(ctx, |editor, ctx| {
+            editor.set_buffer_text(url, ctx);
+        });
+        self.schema = schema;
+        self.schema_dropdown.update(ctx, |dropdown, ctx| {
+            dropdown.set_selected_by_name(schema.display_name(), ctx);
+        });
+        self.url_has_error = validate_url(url).is_err();
+        self.fetch_models_status = None;
+        if !preset_models.is_empty() {
+            self.replace_model_rows(preset_models, ctx);
+        }
+        ctx.notify();
+    }
+
+    fn replace_model_rows(&mut self, models: &[(&str, &str)], ctx: &mut ViewContext<Self>) {
+        self.model_rows.clear();
+        let font_family = Appearance::as_ref(ctx).ui_font_family();
+        let text_colors = crate::settings_view::editor_text_colors(Appearance::as_ref(ctx));
+        for (name, alias) in models {
+            let alias_opt = (!alias.trim().is_empty()).then_some(*alias);
+            let row =
+                Self::create_model_row(Some(name), alias_opt, None, font_family, &text_colors, ctx);
+            let name_editor = row.name_editor.clone();
+            ctx.subscribe_to_view(&name_editor, |me, editor, event, ctx| {
+                me.handle_model_editor_event(&editor, event, ctx);
+            });
+            let alias_editor = row.alias_editor.clone();
+            ctx.subscribe_to_view(&alias_editor, |me, editor, event, ctx| {
+                me.handle_model_editor_event(&editor, event, ctx);
+            });
+            self.model_rows.push(row);
+        }
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    fn fetch_models(&mut self, ctx: &mut ViewContext<Self>) {
+        if self.fetch_models_in_flight {
+            return;
+        }
+        let url = self.endpoint_url_editor.as_ref(ctx).buffer_text(ctx);
+        let Some(models_url) = normalize_models_list_url(&url) else {
+            self.fetch_models_status = Some(("Enter a valid endpoint URL first.".to_owned(), true));
+            ctx.notify();
+            return;
+        };
+        let api_key = self.api_key_editor.as_ref(ctx).buffer_text(ctx);
+        let schema = self.selected_schema(ctx);
+        self.fetch_models_in_flight = true;
+        self.fetch_models_status = Some((format!("Fetching {models_url}..."), false));
+        ctx.notify();
+        ctx.spawn(
+            async move { fetch_remote_model_ids(models_url, api_key, schema).await },
+            |me, result, ctx| {
+                me.fetch_models_in_flight = false;
+                match result {
+                    Ok(model_ids) if model_ids.is_empty() => {
+                        me.fetch_models_status =
+                            Some(("Endpoint returned no models.".to_owned(), true));
+                    }
+                    Ok(model_ids) => {
+                        let added = me.append_discovered_models(&model_ids, ctx);
+                        me.fetch_models_status =
+                            Some((format!("Loaded {added} model(s) from /models."), false));
+                    }
+                    Err(err) => {
+                        me.fetch_models_status = Some((err, true));
+                    }
+                }
+                ctx.notify();
+            },
+        );
+    }
+
+    #[cfg(target_family = "wasm")]
+    fn fetch_models(&mut self, ctx: &mut ViewContext<Self>) {
+        self.fetch_models_status =
+            Some(("Model discovery is unavailable on web.".to_owned(), true));
+        ctx.notify();
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    fn append_discovered_models(
+        &mut self,
+        model_ids: &[String],
+        ctx: &mut ViewContext<Self>,
+    ) -> usize {
+        const MAX_DISCOVERED_MODELS: usize = 20;
+        let mut existing: std::collections::HashSet<String> = self
+            .model_rows
+            .iter()
+            .map(|row| {
+                row.name_editor
+                    .as_ref(ctx)
+                    .buffer_text(ctx)
+                    .trim()
+                    .to_owned()
+            })
+            .filter(|name| !name.is_empty())
+            .collect();
+        let has_single_empty_row = self.model_rows.len() == 1
+            && self.model_rows[0]
+                .name_editor
+                .as_ref(ctx)
+                .buffer_text(ctx)
+                .trim()
+                .is_empty();
+        if has_single_empty_row {
+            self.model_rows.clear();
+        }
+        let font_family = Appearance::as_ref(ctx).ui_font_family();
+        let text_colors = crate::settings_view::editor_text_colors(Appearance::as_ref(ctx));
+        let mut added = 0;
+        for id in model_ids.iter().take(MAX_DISCOVERED_MODELS) {
+            let trimmed = id.trim();
+            if trimmed.is_empty() || !existing.insert(trimmed.to_owned()) {
+                continue;
+            }
+            let row =
+                Self::create_model_row(Some(trimmed), None, None, font_family, &text_colors, ctx);
+            let name_editor = row.name_editor.clone();
+            ctx.subscribe_to_view(&name_editor, |me, editor, event, ctx| {
+                me.handle_model_editor_event(&editor, event, ctx);
+            });
+            let alias_editor = row.alias_editor.clone();
+            ctx.subscribe_to_view(&alias_editor, |me, editor, event, ctx| {
+                me.handle_model_editor_event(&editor, event, ctx);
+            });
+            self.model_rows.push(row);
+            added += 1;
+        }
+        if self.model_rows.is_empty() {
+            self.add_model(ctx);
+        }
+        added
     }
 
     fn add_model(&mut self, ctx: &mut ViewContext<Self>) {
@@ -768,6 +1006,39 @@ impl View for CustomEndpointModal {
             .with_margin_bottom(16.)
             .finish(),
         );
+        if ChannelState::is_local_only() && !is_editing {
+            column.add_child(
+                Container::new(label("Quick presets"))
+                    .with_margin_bottom(6.)
+                    .finish(),
+            );
+            let mut presets_row = Flex::row().with_spacing(8.);
+            for (preset, mouse_state) in EndpointPreset::ALL
+                .into_iter()
+                .zip(self.preset_button_mouse_states.iter())
+            {
+                let btn = appearance
+                    .ui_builder()
+                    .button(ButtonVariant::Secondary, mouse_state.clone())
+                    .with_text_label(preset.label().to_owned())
+                    .with_style(UiComponentStyles {
+                        font_size: Some(12.),
+                        padding: Some(Coords::uniform(4.).left(8.).right(8.)),
+                        ..Default::default()
+                    })
+                    .build()
+                    .on_click(move |ctx, _, _| {
+                        ctx.dispatch_typed_action(CustomEndpointModalAction::ApplyPreset(preset));
+                    })
+                    .finish();
+                presets_row.add_child(btn);
+            }
+            column.add_child(
+                Container::new(presets_row.finish())
+                    .with_margin_bottom(16.)
+                    .finish(),
+            );
+        }
         // Request/response protocol
         column.add_child(
             Container::new(label("API schema"))
@@ -835,9 +1106,13 @@ impl View for CustomEndpointModal {
 
         // API key
         column.add_child(
-            Container::new(label("API key"))
-                .with_margin_bottom(4.)
-                .finish(),
+            Container::new(label(if ChannelState::is_local_only() {
+                "API key (optional for local gateways)"
+            } else {
+                "API key"
+            }))
+            .with_margin_bottom(4.)
+            .finish(),
         );
         column.add_child(
             SavePosition::new(
@@ -972,11 +1247,65 @@ impl View for CustomEndpointModal {
             })
             .finish();
 
+        let mut model_actions = Flex::row()
+            .with_cross_axis_alignment(CrossAxisAlignment::Center)
+            .with_spacing(8.)
+            .with_child(add_model_button);
+        #[cfg(not(target_family = "wasm"))]
+        if ChannelState::is_local_only() {
+            let mut fetch_button = appearance
+                .ui_builder()
+                .button(
+                    ButtonVariant::Secondary,
+                    self.fetch_models_button_mouse_state.clone(),
+                )
+                .with_text_label(if self.fetch_models_in_flight {
+                    "Fetching...".to_owned()
+                } else {
+                    "Fetch models".to_owned()
+                })
+                .with_style(UiComponentStyles {
+                    font_size: Some(14.),
+                    padding: Some(Coords::uniform(6.).left(8.).right(8.)),
+                    ..Default::default()
+                });
+            if self.fetch_models_in_flight {
+                fetch_button = fetch_button.disabled();
+            }
+            model_actions.add_child(
+                fetch_button
+                    .build()
+                    .on_click(|ctx, _, _| {
+                        ctx.dispatch_typed_action(CustomEndpointModalAction::FetchModels);
+                    })
+                    .finish(),
+            );
+        }
         column.add_child(
-            Container::new(add_model_button)
-                .with_margin_bottom(24.)
+            Container::new(model_actions.finish())
+                .with_margin_bottom(if self.fetch_models_status.is_some() {
+                    8.
+                } else {
+                    24.
+                })
                 .finish(),
         );
+        if let Some((status, is_error)) = &self.fetch_models_status {
+            column.add_child(
+                Container::new(
+                    Text::new(status.clone(), appearance.ui_font_family(), LABEL_FONT_SIZE)
+                        .with_color(if *is_error {
+                            theme.ui_error_color()
+                        } else {
+                            theme.nonactive_ui_text_color().into()
+                        })
+                        .soft_wrap(true)
+                        .finish(),
+                )
+                .with_margin_bottom(16.)
+                .finish(),
+            );
+        }
 
         // Bottom buttons row
         let mut buttons_row = Flex::row()
@@ -1081,11 +1410,73 @@ fn validate_url(url: &str) -> Result<(), &'static str> {
 }
 
 fn is_endpoint_form_valid(name: &str, url: &str, api_key: &str, has_models: bool) -> bool {
+    let api_key_ok = ChannelState::is_local_only() || !api_key.trim().is_empty();
     !name.trim().is_empty()
         && !url.trim().is_empty()
-        && !api_key.trim().is_empty()
+        && api_key_ok
         && has_models
         && validate_url(url).is_ok()
+}
+
+#[cfg(not(target_family = "wasm"))]
+async fn fetch_remote_model_ids(
+    models_url: String,
+    api_key: String,
+    schema: CustomEndpointSchema,
+) -> Result<Vec<String>, String> {
+    async_compat::Compat::new(async move {
+        let client = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(10))
+            .build()
+            .map_err(|err| format!("Failed to build HTTP client: {err}"))?;
+        let mut request = client.get(&models_url);
+        let trimmed_key = api_key.trim();
+        if !trimmed_key.is_empty() {
+            match schema {
+                CustomEndpointSchema::AnthropicMessages => {
+                    request = request
+                        .header("x-api-key", trimmed_key)
+                        .header("anthropic-version", "2023-06-01");
+                }
+                CustomEndpointSchema::OpenaiChatCompletions
+                | CustomEndpointSchema::OpenaiResponses => {
+                    request = request.bearer_auth(trimmed_key);
+                }
+            }
+        }
+        let response = request
+            .send()
+            .await
+            .map_err(|err| format!("Failed to reach {models_url}: {err}"))?;
+        let status = response.status();
+        let body = response
+            .text()
+            .await
+            .map_err(|err| format!("Failed to read response body: {err}"))?;
+        if !status.is_success() {
+            return Err(format!("HTTP {status} from {models_url}"));
+        }
+        let payload: serde_json::Value = serde_json::from_str(&body)
+            .map_err(|err| format!("Invalid JSON from /models: {err}"))?;
+        let ids = payload
+            .get("data")
+            .and_then(serde_json::Value::as_array)
+            .or_else(|| payload.get("models").and_then(serde_json::Value::as_array))
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|item| {
+                        item.get("id")
+                            .or_else(|| item.get("name"))
+                            .and_then(serde_json::Value::as_str)
+                            .map(str::to_owned)
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        Ok(ids)
+    })
+    .await
 }
 
 impl TypedActionView for CustomEndpointModal {
@@ -1106,6 +1497,8 @@ impl TypedActionView for CustomEndpointModal {
                 self.schema = *schema;
                 ctx.notify();
             }
+            CustomEndpointModalAction::ApplyPreset(preset) => self.apply_preset(*preset, ctx),
+            CustomEndpointModalAction::FetchModels => self.fetch_models(ctx),
         }
     }
 }
