@@ -1080,6 +1080,9 @@ impl ServerApi {
     /// Sends an authenticated empty POST request to /client/login, which signals to the server
     /// that the user is logged in.
     pub async fn notify_login(&self) {
+        if ChannelState::is_local_only() {
+            return;
+        }
         match self.get_or_refresh_access_token().await {
             Ok(auth_token) => {
                 let url = format!("{}/client/login", ChannelState::server_root_url());
@@ -1119,6 +1122,9 @@ impl ServerApi {
         event: impl TelemetryEvent,
         settings_snapshot: PrivacySettingsSnapshot,
     ) -> Result<()> {
+        if ChannelState::is_local_only() {
+            return Ok(());
+        }
         let user_id = self.user_id();
         let anonymous_id = self.anonymous_id();
         self.telemetry_api
@@ -1136,6 +1142,10 @@ impl ServerApi {
         &self,
         settings_snapshot: PrivacySettingsSnapshot,
     ) -> Result<usize> {
+        if ChannelState::is_local_only() {
+            crate::server::telemetry::clear_event_queue();
+            return Ok(0);
+        }
         self.telemetry_api.flush_events(settings_snapshot).await
     }
 
@@ -1146,6 +1156,9 @@ impl ServerApi {
         path: &Path,
         settings_snapshot: PrivacySettingsSnapshot,
     ) -> Result<()> {
+        if ChannelState::is_local_only() {
+            return Ok(());
+        }
         self.telemetry_api
             .flush_persisted_events_to_rudder(path, settings_snapshot)
             .await
@@ -1160,6 +1173,10 @@ impl ServerApi {
         max_event_count: usize,
         settings_snapshot: PrivacySettingsSnapshot,
     ) -> Result<()> {
+        if ChannelState::is_local_only() {
+            crate::server::telemetry::clear_event_queue();
+            return Ok(());
+        }
         self.telemetry_api
             .flush_and_persist_events(max_event_count, settings_snapshot)
     }
@@ -1361,6 +1378,7 @@ impl ServerApi {
     }
 
     pub async fn server_time(&self) -> Result<ServerTime> {
+        self.ensure_cloud_enabled()?;
         if let Some(cached) = self.cached_server_time() {
             return Ok(cached);
         }
@@ -1411,6 +1429,7 @@ impl ServerApi {
         include_changelogs: bool,
         is_daily: bool,
     ) -> Result<ChannelVersions> {
+        self.ensure_cloud_enabled()?;
         let mut url = Url::parse(&ChannelState::server_root_url())
             .expect("Should not fail to parse server root URL");
         if is_daily {

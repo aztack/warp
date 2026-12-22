@@ -5,4 +5,5 @@ pub mod iap;
 pub mod network_logging;
 mod public_api;
 
+pub use base_client::LocalOnlyModeError;
 pub use public_api::{HttpStatusError, PresignedDownloadResponse};

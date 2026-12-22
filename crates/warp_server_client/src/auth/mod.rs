@@ -218,6 +218,7 @@ impl AuthClient for AuthClientImpl {
         referral_code: Option<String>,
         anonymous_user_type: AnonymousUserType,
     ) -> Result<CreateAnonymousUserResult> {
+        self.base_client.ensure_cloud_enabled()?;
         let operation = CreateAnonymousUser::build(CreateAnonymousUserVariables {
             input: warp_graphql::mutations::create_anonymous_user::CreateAnonymousUserInput {
                 anonymous_user_type,
@@ -298,6 +299,7 @@ impl AuthClient for AuthClientImpl {
         &self,
         auth_token: Option<&'a str>,
     ) -> Result<GqlUserOutput> {
+        self.base_client.ensure_cloud_enabled()?;
         let operation = GetUser::build(GetUserVariables {
             request_context: warp_graphql::client::get_request_context(),
         });

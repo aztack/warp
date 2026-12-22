@@ -111,6 +111,7 @@ pub(crate) async fn send_graphql_request_with_options<QF, O>(
 where
     O: Operation<QF> + Send,
 {
+    base_client.ensure_cloud_enabled()?;
     let operation_name = operation.operation_name().map(Cow::into_owned);
     let response = match operation
         .send_request(base_client.owned_http_client(), options)

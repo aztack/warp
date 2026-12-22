@@ -410,6 +410,14 @@ impl Client {
             prevent_sleep_reason,
         } = request;
 
+        if ChannelState::is_local_only() && is_warp_cloud_url(request.url()) {
+            log::debug!(
+                "Blocked outbound Warp cloud request in local-only mode: {}",
+                request.url()
+            );
+            return Err(local_only_blocked_reqwest_error());
+        }
+
         if let Some(before_response_send_fn) = &self.before_request_sent {
             before_response_send_fn(&request, &serialized_payload);
         }
@@ -445,6 +453,30 @@ pub fn is_warp_server_origin(url: &reqwest::Url) -> bool {
     .iter()
     .filter_map(|candidate| reqwest::Url::parse(candidate.as_ref()).ok())
     .any(|candidate| candidate.origin() == url.origin())
+}
+
+/// Whether `url` targets a Warp-operated cloud endpoint or Firebase Auth.
+pub fn is_warp_cloud_url(url: &reqwest::Url) -> bool {
+    if is_warp_server_origin(url) {
+        return true;
+    }
+    if reqwest::Url::parse(ChannelState::oz_root_url().as_ref())
+        .ok()
+        .is_some_and(|oz| oz.origin() == url.origin())
+    {
+        return true;
+    }
+    matches!(
+        url.host_str(),
+        Some("identitytoolkit.googleapis.com" | "securetoken.googleapis.com")
+    )
+}
+
+fn local_only_blocked_reqwest_error() -> reqwest::Error {
+    reqwest::Client::new()
+        .get("")
+        .build()
+        .expect_err("empty URL must fail in-memory without opening a socket")
 }
 
 /// Returns the current OTEL span context formatted as a W3C `traceparent` value
@@ -534,6 +566,24 @@ impl<'a> RequestBuilder<'a> {
     /// Sends the request to the endpoint, which is assumed to be a streaming server-sent-events
     /// endpoint, and returns a corresponding `EventSource`.
     pub fn eventsource(self) -> EventSourceStream {
+        if ChannelState::is_local_only()
+            && self
+                .wrapped
+                .try_clone()
+                .and_then(|builder| builder.build().ok())
+                .is_some_and(|request| is_warp_cloud_url(request.url()))
+        {
+            let blocked = stream! {
+                yield Err(reqwest_eventsource::Error::Transport(local_only_blocked_reqwest_error()));
+            };
+            cfg_if::cfg_if! {
+                if #[cfg(target_family = "wasm")] {
+                    return blocked.boxed_local();
+                } else {
+                    return blocked.boxed();
+                }
+            }
+        }
         let prevent_sleep_reason = self.prevent_sleep_reason;
         cfg_if::cfg_if! {
             if #[cfg(target_family = "wasm")] {

@@ -2992,6 +2992,7 @@ impl AIClient for ServerApi {
         &self,
         referrer: Option<String>,
     ) -> Result<ModelsByFeature, anyhow::Error> {
+        self.ensure_cloud_enabled()?;
         // This resolver is public; it does not require an auth token. We must NOT go through
         // `send_graphql_request`, which awaits `get_or_refresh_access_token()`
         let variables = FreeAvailableModelsVariables {

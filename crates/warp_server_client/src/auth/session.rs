@@ -21,6 +21,7 @@ use warp_server_auth::user::FirebaseAuthTokens;
 use warpui_core::r#async::{BoxFuture, Timer};
 
 use super::UserAuthenticationError;
+use crate::base_client::LocalOnlyModeError;
 
 const FETCH_ACCESS_TOKEN_TIMEOUT: Duration = Duration::from_secs(5);
 const INITIAL_PROXY_RETRY_DELAY: Duration = Duration::from_secs(30);
@@ -239,6 +240,9 @@ impl AuthSession {
     }
 
     pub async fn get_or_refresh_access_token(&self) -> Result<AuthToken> {
+        if ChannelState::is_local_only() {
+            return Err(LocalOnlyModeError.into());
+        }
         if cfg!(feature = "skip_login") {
             bail!("skip_login enabled; failing all authenticated requests");
         }
@@ -385,6 +389,11 @@ impl AuthSession {
         &self,
         token: LoginToken,
     ) -> StdResult<Credentials, UserAuthenticationError> {
+        if ChannelState::is_local_only() {
+            return Err(UserAuthenticationError::Unexpected(
+                LocalOnlyModeError.into(),
+            ));
+        }
         match token {
             LoginToken::Firebase(firebase_token) => {
                 let tokens = self
@@ -404,6 +413,11 @@ impl AuthSession {
     pub async fn request_device_code(
         &self,
     ) -> StdResult<oauth2::StandardDeviceAuthorizationResponse, UserAuthenticationError> {
+        if ChannelState::is_local_only() {
+            return Err(UserAuthenticationError::Unexpected(
+                LocalOnlyModeError.into(),
+            ));
+        }
         self.oauth_client
             .exchange_device_code()
             .request_async(self.client.as_ref())
@@ -417,6 +431,11 @@ impl AuthSession {
         details: &oauth2::StandardDeviceAuthorizationResponse,
         timeout: Duration,
     ) -> StdResult<FirebaseToken, UserAuthenticationError> {
+        if ChannelState::is_local_only() {
+            return Err(UserAuthenticationError::Unexpected(
+                LocalOnlyModeError.into(),
+            ));
+        }
         let result = self
             .oauth_client
             .exchange_device_access_token(details)

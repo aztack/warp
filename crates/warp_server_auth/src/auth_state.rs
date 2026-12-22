@@ -131,6 +131,12 @@ impl AuthState {
             return state;
         }
 
+        // In local-only mode, ignore cached Warp cloud credentials without deleting them so
+        // launching later with `--warp-cloud` restores the existing account cleanly.
+        if ChannelState::is_local_only() {
+            return state;
+        }
+
         // Try WARP_USER_SECRET environment variable.
         if let Some(persisted) = option_env!("WARP_USER_SECRET")
             .and_then(|s| serde_json::from_str::<PersistedUser>(s).ok())

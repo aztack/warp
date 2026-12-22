@@ -8,6 +8,7 @@ use futures::StreamExt as _;
 use futures::lock::Mutex as AsyncMutex;
 use instant::Duration;
 use parking_lot::{Mutex, RwLock};
+use warp_core::channel::ChannelState;
 use warp_graphql::client::RequestOptions;
 use warp_isolation_platform::{IsolationPlatformError, WorkloadToken, issue_workload_token};
 use warp_server_auth::auth_state::AuthState;
@@ -36,6 +37,13 @@ pub const AGENT_SOURCE_HEADER: &str = "X-Oz-Api-Source";
 /// a header that disagrees with the request body or an existing resource; adding this header
 /// is not itself proof of membership.
 pub const TEAM_UID_HEADER: &str = "X-Warp-Team-Uid";
+
+/// Returned when a Warp cloud backend request is attempted while in local-only mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error(
+    "Warp cloud services are disabled in local-only mode; relaunch with --warp-cloud to sign in."
+)]
+pub struct LocalOnlyModeError;
 
 /// IDs in the staging database that were created specifically for evals.
 ///
@@ -265,7 +273,16 @@ impl BaseClient {
         self.auth_session.allowed_to_refresh_token()
     }
 
+    /// Fails immediately when Warp cloud services are disabled in local-only mode.
+    pub fn ensure_cloud_enabled(&self) -> Result<()> {
+        if ChannelState::is_local_only() {
+            return Err(LocalOnlyModeError.into());
+        }
+        Ok(())
+    }
+
     pub async fn get_or_refresh_access_token(&self) -> Result<AuthToken> {
+        self.ensure_cloud_enabled()?;
         self.auth_session.get_or_refresh_access_token().await
     }
 
@@ -309,6 +326,7 @@ impl BaseClient {
     /// that pin one for later reuse want
     /// [`Self::get_ambient_workload_token_valid_until`] instead.
     pub async fn get_or_create_ambient_workload_token(&self) -> Result<Option<String>> {
+        self.ensure_cloud_enabled()?;
         let valid_until = Utc::now() + AMBIENT_WORKLOAD_TOKEN_EXPIRY_MARGIN;
         Ok(self
             .workload_token_valid_until(valid_until, AMBIENT_WORKLOAD_TOKEN_DURATION)
@@ -459,6 +477,7 @@ impl BaseClient {
         &self,
         timeout: Option<Duration>,
     ) -> Result<RequestOptions> {
+        self.ensure_cloud_enabled()?;
         let auth_token = self
             .get_or_refresh_access_token()
             .await
