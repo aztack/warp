@@ -10,7 +10,7 @@ use super::Channel;
 use crate::AppId;
 use crate::channel::config::{
     ChannelConfig, IapConfig, McpOAuthProviderConfig, OzConfig, RudderStackDestination,
-    WarpServerConfig,
+    WarpCloudMode, WarpServerConfig,
 };
 
 lazy_static! {
@@ -32,15 +32,25 @@ pub struct ChannelState {
     additional_features: HashSet<FeatureFlag>,
 
     config: ChannelConfig,
+
+    cloud_mode: WarpCloudMode,
 }
 
 impl ChannelState {
     pub fn init() -> Self {
         let channel = Channel::Oss;
         let app_id = AppId::new("dev", "warp", "WarpOss");
+        // Keep the lazy default in WarpCloud mode for test binaries that never call
+        // `ChannelState::set` and expect mock server / auth flows by default.
+        let cloud_mode = if cfg!(any(test, feature = "test-util")) {
+            WarpCloudMode::WarpCloud
+        } else {
+            WarpCloudMode::LocalOnly
+        };
         Self {
             channel,
             additional_features: Default::default(),
+            cloud_mode,
             config: ChannelConfig {
                 app_id,
                 logfile_name: "".into(),
@@ -68,6 +78,7 @@ impl ChannelState {
         Self {
             channel,
             additional_features: Default::default(),
+            cloud_mode: WarpCloudMode::WarpCloud,
             config,
         }
     }
@@ -77,8 +88,25 @@ impl ChannelState {
         self
     }
 
+    pub fn with_cloud_mode(mut self, mode: WarpCloudMode) -> Self {
+        self.cloud_mode = mode;
+        self
+    }
+
     pub fn set(state: ChannelState) {
         *CHANNEL_STATE.lock() = state;
+    }
+
+    pub fn cloud_mode() -> WarpCloudMode {
+        CHANNEL_STATE.lock().cloud_mode
+    }
+
+    pub fn is_local_only() -> bool {
+        matches!(Self::cloud_mode(), WarpCloudMode::LocalOnly)
+    }
+
+    pub fn set_cloud_mode(mode: WarpCloudMode) {
+        CHANNEL_STATE.lock().cloud_mode = mode;
     }
 
     pub fn is_release_bundle() -> bool {
@@ -260,6 +288,9 @@ impl ChannelState {
     }
 
     pub fn session_sharing_server_url() -> Option<Cow<'static, str>> {
+        if Self::is_local_only() {
+            return None;
+        }
         cfg_if::cfg_if! {
             if #[cfg(feature = "test-util")] {
                 Some(Cow::Borrowed("fake_session_sharing_url"))

@@ -4,7 +4,9 @@
 
 use anyhow::Result;
 use warp_core::AppId;
-use warp_core::channel::{Channel, ChannelConfig, ChannelState, OzConfig, WarpServerConfig};
+use warp_core::channel::{
+    Channel, ChannelConfig, ChannelState, OzConfig, WarpCloudMode, WarpServerConfig,
+};
 
 // Simple wrapper around warp::run() for Warp OSS builds.
 fn main() -> Result<()> {
@@ -20,7 +22,8 @@ fn main() -> Result<()> {
             autoupdate_config: None,
             mcp_static_config: None,
         },
-    );
+    )
+    .with_cloud_mode(WarpCloudMode::LocalOnly);
     if cfg!(debug_assertions) {
         state = state.with_additional_features(warp_features::DEBUG_FLAGS);
     }

@@ -56,6 +56,7 @@ pub const WS_SERVER_URL_OVERRIDE_ENV: &str = "WARP_WS_SERVER_URL";
 pub const SESSION_SHARING_SERVER_URL_OVERRIDE_ENV: &str = "WARP_SESSION_SHARING_SERVER_URL";
 pub const PREWARMED_SANDBOX_CONTROL_URL_OVERRIDE_ENV: &str = "WARP_PREWARMED_SANDBOX_CONTROL_URL";
 pub const WARP_PREWARMED_SANDBOX_ID_ENV: &str = "WARP_PREWARMED_SANDBOX_ID";
+pub const WARP_CLOUD_ENV: &str = "WARP_CLOUD";
 
 /// Options related to the parent process that spawned this Warp instance.
 #[derive(Debug, Default, Clone, clap::Args)]
@@ -147,6 +148,15 @@ pub struct Args {
     /// Enable debug mode.
     #[arg(long = "debug", global = true, help = "Enable debug logging")]
     debug: bool,
+
+    /// Enable Warp cloud backend connectivity and account login on local-only builds.
+    #[arg(
+        long = "warp-cloud",
+        global = true,
+        env = WARP_CLOUD_ENV,
+        help = "Enable Warp cloud services and account sign-in"
+    )]
+    warp_cloud: bool,
 
     /// Override the server root URL.
     #[arg(
@@ -478,6 +488,11 @@ impl Args {
     /// Returns true if debug logging is enabled.
     pub fn debug(&self) -> bool {
         self.debug
+    }
+
+    /// Returns true if Warp cloud services were explicitly enabled via CLI or env.
+    pub fn warp_cloud(&self) -> bool {
+        self.warp_cloud
     }
 
     pub fn server_root_url(&self) -> Option<&str> {

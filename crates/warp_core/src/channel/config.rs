@@ -4,6 +4,17 @@ use serde::{Deserialize, Serialize};
 
 use crate::AppId;
 
+/// Whether the client runs purely locally or connects to Warp's cloud services.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WarpCloudMode {
+    /// Pure local execution without Warp cloud connections or account login.
+    LocalOnly,
+    /// Connects to Warp's hosted cloud backend and authentication services.
+    #[default]
+    WarpCloud,
+}
+
 #[derive(Debug, Deserialize, Serialize)]
 pub struct ChannelConfig {
     /// The application ID for this channel.
