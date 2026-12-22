@@ -11,6 +11,7 @@ use itertools::Itertools as _;
 use persistence::model::{
     AgentConversation, AgentConversationData, AgentConversationRecord, AgentConversationSummary,
 };
+use warp_core::channel::ChannelState;
 use warp_features::FeatureFlag;
 use warpui::{AppContext, SingletonEntity};
 
@@ -109,7 +110,7 @@ pub async fn load_conversation_from_server(
     server_conversation_token: ServerConversationToken,
     server_api: Arc<dyn AIClient>,
 ) -> Option<CloudConversationData> {
-    if !FeatureFlag::CloudConversations.is_enabled() {
+    if ChannelState::is_local_only() || !FeatureFlag::CloudConversations.is_enabled() {
         return None;
     }
 

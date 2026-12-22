@@ -21,6 +21,7 @@ use itertools::Itertools;
 pub use query::query_conversation_entries;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use warp_cli::agent::Harness;
+use warp_core::channel::ChannelState;
 use warp_core::execution_mode::AppExecutionMode;
 use warp_core::ui::icons::Icon;
 use warp_core::ui::theme::WarpTheme;
@@ -959,7 +960,11 @@ impl AgentConversationsModel {
             self.conversations.insert(conversation_id, metadata);
         }
         if self.initial_load_state == InitialConversationLoadState::LoadingLocal {
-            self.initial_load_state = InitialConversationLoadState::WaitingForCloud;
+            self.initial_load_state = if ChannelState::is_local_only() {
+                InitialConversationLoadState::Loaded
+            } else {
+                InitialConversationLoadState::WaitingForCloud
+            };
         }
 
         ctx.emit(AgentConversationsModelEvent::ConversationsLoaded);
@@ -968,6 +973,10 @@ impl AgentConversationsModel {
     /// Fetches tasks and cloud conversation metadata async. Cloud conversation metadata is merged with
     /// metadata stored in local db in the BlocklistAIHistoryModel
     fn fetch_ambient_agent_tasks_and_cloud_convo_metadata(&mut self, ctx: &mut ModelContext<Self>) {
+        if ChannelState::is_local_only() {
+            self.initial_load_state = InitialConversationLoadState::Loaded;
+            return;
+        }
         let auth_state = AuthStateProvider::as_ref(ctx).get();
         let Some(creator_uid) = auth_state.user_id().map(|uid| uid.as_string()) else {
             // If we don't have a user ID, don't pull tasks

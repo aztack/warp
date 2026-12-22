@@ -1,5 +1,6 @@
 use ai_types::AIConversationId;
 use anyhow::Context as _;
+use warp_core::channel::ChannelState;
 use warp_errors::report_error;
 use warp_features::FeatureFlag;
 use warpui::{AppContext, EntityId, SingletonEntity};
@@ -20,7 +21,9 @@ pub fn delete_conversation(
     BlocklistAIHistoryModel::handle(ctx).update(ctx, |history, model_ctx| {
         history.delete_conversation(conversation_id, terminal_view_id, model_ctx);
 
-        if let Some(token) = server_conversation_token {
+        if !ChannelState::is_local_only()
+            && let Some(token) = server_conversation_token
+        {
             if FeatureFlag::CloudConversations.is_enabled() {
                 // Delete the conversation from the cloud.
                 let server_api = server_api.clone();
@@ -80,6 +83,7 @@ pub fn remove_conversation(
         history.remove_conversation(conversation_id, terminal_view_id, model_ctx);
 
         if let (Some(token), Some(server_api)) = (server_conversation_token, server_api)
+            && !ChannelState::is_local_only()
             && FeatureFlag::CloudConversations.is_enabled() {
                 // Delete the conversation from the cloud.
                 model_ctx.spawn(

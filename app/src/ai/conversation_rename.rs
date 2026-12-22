@@ -1,4 +1,5 @@
 use ai_types::AIConversationId;
+use warp_core::channel::ChannelState;
 use warpui::{SingletonEntity, View, ViewContext};
 
 use crate::ai::blocklist::{BeginConversationRenameError, BlocklistAIHistoryModel};
@@ -54,6 +55,44 @@ pub(crate) fn rename_conversation<T: View>(
     }
 
     let history = BlocklistAIHistoryModel::handle(ctx);
+    if ChannelState::is_local_only() {
+        let window_id = ctx.window_id();
+        match history.update(ctx, |history, ctx| {
+            history.rename_conversation_locally(conversation_id, title.clone(), ctx)
+        }) {
+            Ok(()) => {
+                ToastStack::handle(ctx).update(ctx, |toast_stack, ctx| {
+                    toast_stack.add_ephemeral_toast(
+                        DismissibleToast::success(format!("Conversation renamed to {title}")),
+                        window_id,
+                        ctx,
+                    );
+                });
+            }
+            Err(err) => {
+                let message = match err {
+                    BeginConversationRenameError::MissingServerConversationToken => {
+                        NOT_SYNCED_MESSAGE
+                    }
+                    BeginConversationRenameError::RenameInProgress => RENAME_IN_PROGRESS_MESSAGE,
+                    BeginConversationRenameError::ConversationNotFound => {
+                        CONVERSATION_NOT_FOUND_MESSAGE
+                    }
+                    BeginConversationRenameError::ConversationNotReady => {
+                        CONVERSATION_NOT_READY_MESSAGE
+                    }
+                };
+                ToastStack::handle(ctx).update(ctx, |toast_stack, ctx| {
+                    toast_stack.add_ephemeral_toast(
+                        DismissibleToast::error(message.to_owned()),
+                        window_id,
+                        ctx,
+                    );
+                });
+            }
+        }
+        return;
+    }
     let server_conversation_id = match history.update(ctx, |history, ctx| {
         history.begin_conversation_rename(conversation_id, title.clone(), ctx)
     }) {

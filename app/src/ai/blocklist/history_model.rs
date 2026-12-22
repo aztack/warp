@@ -15,6 +15,7 @@ use persistence::model::{AgentConversation, AgentConversationData};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 use warp_cli::agent::Harness;
+use warp_core::channel::ChannelState;
 use warp_core::ui::icons::Icon;
 use warp_features::FeatureFlag;
 use warp_multi_agent_api::RequestCharges;
@@ -743,6 +744,27 @@ impl BlocklistAIHistoryModel {
             metadata.server_conversation_metadata = Some(server_metadata.clone());
             metadata.has_cloud_data = true;
         }
+    }
+
+    /// Renames a conversation purely in local state and SQLite without contacting Warp cloud.
+    pub(crate) fn rename_conversation_locally(
+        &mut self,
+        conversation_id: AIConversationId,
+        title: String,
+        ctx: &mut ModelContext<Self>,
+    ) -> Result<(), BeginConversationRenameError> {
+        let conversation = self
+            .conversations_by_id
+            .get(&conversation_id)
+            .ok_or(BeginConversationRenameError::ConversationNotFound)?;
+        let root_task = conversation
+            .get_root_task()
+            .ok_or(BeginConversationRenameError::ConversationNotReady)?;
+        if root_task.source().is_none() {
+            return Err(BeginConversationRenameError::ConversationNotReady);
+        }
+        self.apply_conversation_title(conversation_id, title, ctx);
+        Ok(())
     }
 
     /// Starts an optimistic local rename and records rollback state.
@@ -2169,7 +2191,7 @@ impl BlocklistAIHistoryModel {
             && conversation.server_metadata().is_none()
             && conversation.server_conversation_token().is_some();
 
-        if should_fetch_metadata {
+        if !ChannelState::is_local_only() && should_fetch_metadata {
             let server_token = conversation
                 .server_conversation_token()
                 .unwrap()
