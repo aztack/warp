@@ -1,0 +1,42 @@
+## 1. Phase 0: Local-Only Runtime & Cloud Short-Circuit (MVP)
+
+- [x] 1.1 Add `WarpCloudMode { LocalOnly, WarpCloud }` and `ChannelState::is_local_only()` / `ChannelState::set_cloud_mode(...)` in `crates/warp_core/src/channel/{config,state,mod}.rs`, defaulting `Channel::Oss` (`app/src/bin/oss.rs`, `crates/warp_tui/src/bin/oss.rs`, `ChannelState::init()`) to `LocalOnly`.
+- [x] 1.2 Add `--warp-cloud` (env `WARP_CLOUD`) to both GUI `crates/warp_cli/src/lib.rs::Args` and TUI `crates/warp_tui/src/session.rs::TuiArgs`, applying the mode switch before `initialize_app` to preserve explicit Warp account login.
+- [x] 1.3 Add transport-level hard short-circuits in `crates/warp_server_client/src/base_client.rs` and `app/src/server/server_api.rs` so any Warp backend REST, GraphQL, WebSocket, or Firebase call fails immediately with a local-only error when `ChannelState::is_local_only()` is `true`.
+- [x] 1.4 Skip cloud background tasks in `LocalOnly` mode across `app/src/lib.rs`, `app/src/settings/cloud_preferences_syncer.rs`, and `app/src/font_fallback.rs` (`SyncQueue` cloud flush, RTC/Session Sharing WebSockets, `ServerExperiments`, `ChangelogModel`, `AutoupdateState`, remote font downloads), and emit `CloudPreferencesSyncerEvent::InitialLoadCompleted` immediately on startup.
+- [x] 1.5 Bypass startup login gates and hide cloud-only UI noise in `LocalOnly` mode: `app/src/root_view.rs` (`requires_post_onboarding_login`), `crates/warp_tui/src/{root_view,session}.rs` (boot directly into `RootTuiState::Terminal` without `TuiLoginModel`), and hide login banners, billing/upgrade CTAs, team/Drive sync controls, Session Sharing, and Oz cloud agent entry points.
+
+## 2. Phase 1: Personal LLM Configuration — DeepSeek, Relay & Local Gateway (MVP)
+
+- [x] 2.1 Add first-class `LLMProvider::DeepSeek` (`slug = "deepseek"`, display name `"DeepSeek"`, placeholder `"sk-..."`) in `crates/ai/src/llm_provider.rs` and backward-compatible `deepseek: Option<String>` in `crates/ai/src/api_keys.rs::ApiKeys`, enabling `warp-tui --set-provider-api-key deepseek` and `--clear-provider-api-key deepseek`.
+- [x] 2.2 Unlock `is_byo_api_key_enabled` and `is_byo_endpoint_enabled` for `LocalOnly` mode in `app/src/workspaces/user_workspaces/billing_workspace_settings.rs`, and update `app/src/settings_view/warp_agent_page.rs` and `crates/warp_tui/src/api_keys_menu.rs` to remove login/upgrade restrictions and hide server-hosted OAuth subscription entries.
+- [x] 2.3 Relax local gateway validation in `LocalOnly` mode: update `crates/ai/src/api_keys.rs::validate_custom_endpoint_url` to permit `http://` and `localhost` / loopback / private LAN IPs while preserving strict HTTPS/non-private validation in `WarpCloud` mode; permit empty `api_key` in `CustomEndpointModal` and `ApiKeyManager`; add optional `context_window` and `vision_supported` metadata fields on `CustomEndpointModel`.
+- [x] 2.4 Improve relay and local gateway setup UX: add quick-fill presets (DeepSeek, OpenAI-compatible relay, Anthropic-compatible relay, Ollama, LM Studio) and a "Fetch Models" (`/models`) button in `app/src/settings_view/custom_inference_modal.rs`, and add custom endpoint creation/editing in `crates/warp_tui/src/api_keys_menu.rs`.
+- [x] 2.5 Update `app/src/ai/llms.rs`, `app/src/ai/request_usage_model.rs`, and `app/src/ai/blocklist/prompt/prompt_alert.rs` to build the local model catalog from configured provider keys (including DeepSeek `deepseek-chat` and `deepseek-reasoner`) and `custom_endpoints`, exclude the cloud `"auto"` placeholder, auto-select the first configured personal model, bypass `NetworkStatus::is_online()` for loopback endpoints, and show a direct configuration CTA when no personal model is configured.
+
+## 3. Phase 2: Built-In Direct-LLM Agent Engine (MVP)
+
+- [x] 3.1 Create workspace crate `crates/local_llm` (registered in root `Cargo.toml` and `app/Cargo.toml`) with an independent HTTP-capable `reqwest::Client`, `ResolvedLlmTarget`, and deterministic base URL normalization for OpenAI Chat Completions, Anthropic Messages, OpenAI Responses, and `/models`.
+- [x] 3.2 Implement request translation (`prompt.rs`, `translate_in.rs`, `tools.rs`, `context.rs`): build the local system prompt (OS/Shell/CWD/project rules/Skills), linearize `tasks` + `input` (including DeepSeek `deepseek-reasoner` same-turn `reasoning_content` preservation and prior-turn stripping), project JSON Schemas for the 10 core local tools plus dynamic `mcp_context` tools, and implement oversized tool-output truncation and `context_window_limit` trimming.
+- [x] 3.3 Implement the `ResponseEvent` streaming state machine (`translate_out.rs`): emit `StreamInit`, `CreateTask`, echoed `UserQuery` / `ToolCallResult`, `ModelUsed`, streamed `AgentReasoning` / `AgentOutput` (`AddMessagesToTask` + `AppendToMessageContent`), validated `ToolCall` actions, and `StreamFinished` (with real `token_usage`), wired to `cancellation_rx` for immediate upstream stream abort.
+- [x] 3.4 Implement P0 protocol adapters: `providers/openai_chat.rs` (DeepSeek, OpenAI, OpenAI-compatible relays, Ollama/LM Studio/vLLM with `delta.reasoning_content`, incremental `tool_calls`, and resilience to missing `usage` or unsupported `stream_options`) and `providers/anthropic.rs` (Anthropic Messages `thinking`, `text`, `tool_use`, and `usage`).
+- [x] 3.5 Implement P1 protocol adapter: `providers/openai_responses.rs` (OpenAI Responses SSE reasoning, text, tool calls, and usage mapping).
+- [x] 3.6 Wire `crates/local_llm` into `app/src/ai/agent/api/impl.rs::generate_multi_agent_output` and `get_supported_tools`: exclude cloud-only tools (`SearchCodebase`, `UploadFileArtifact`, cloud orchestration tools) in `LocalOnly` mode, disable passive suggestion requests, and map upstream HTTP/network/parse errors into actionable `AIApiError` diagnostics.
+
+## 4. MVP Verification Gate (Phase 0–2 Acceptance)
+
+- [x] 4.1 Add unit tests in `crates/local_llm` and `crates/ai` covering URL normalization, mode-aware URL validation, empty API keys, DeepSeek `reasoning_content` same-turn replay vs prior-turn stripping, OpenAI/Anthropic SSE parsing, malformed tool-call argument handling, context trimming, `ResponseEvent` sequencing, and cancellation.
+- [x] 4.2 Run targeted test, lint, and formatting checks: `cargo nextest run -p local_llm -p ai -p warp_core -p warp_tui`, `cargo clippy -p local_llm -p ai -p warp -p warp_tui --all-targets --tests -- -D warnings`, and `./script/format`.
+- [x] 4.3 Verify zero Warp cloud egress offline: launch `warp-oss` GUI and `warp-tui` disconnected from the internet, confirming zero requests to Warp domains, zero login blocks, and zero error dialogs; then launch with `--warp-cloud` to verify Warp login remains accessible.
+- [ ] 4.4 Run end-to-end Agent Mode verification against all three model tiers: DeepSeek API key (`deepseek-chat` and `deepseek-reasoner`), third-party relays (at least one OpenAI-compatible and one Anthropic-compatible), and a local LLM gateway (e.g. Ollama `http://localhost:11434/v1`, including offline mode) covering multi-turn chat, streamed reasoning, `Grep`/`FileGlobV2`/`ReadFiles`, `RunShellCommand` approval and feedback, `ApplyFileDiffs` preview and apply, local MCP tool calls, and Stop cancellation.
+
+## 5. Phase 3 (Follow-up): Secondary Local AI & Pure-Local Conversation History
+
+- [x] 5.1 Reuse `crates/local_llm` single-shot completion helper to replace Warp cloud calls in `app/src/ai_assistant/requests.rs`, `app/src/ai/generate_code_review_content/` (Commit/PR text), `app/src/ai/generate_block_title/`, and optional AI suggestions in `app/src/ai/predict/next_command_model.rs`.
+- [x] 5.2 Audit and harden `app/src/ai/agent_conversations_model.rs` and `app/src/ai/restored_conversations.rs` so conversation listing, search, rename, delete, restart restoration, and continuation operate purely on local SQLite without calling `get_ai_conversation` or `list_ai_conversation_metadata`.
+
+## 6. Phase 4 (Optional): Local Interactive ACP & Local Model Routers
+
+- [x] 6.1 Wire the existing ACP harness driver (`app/src/ai/agent_sdk/driver/harness/acp/` and `app/src/ai/blocklist/controller/external_harness.rs`) to local interactive tabs so users can run local Claude Code, Codex, or Gemini CLI natively without Warp sign-in.
+- [x] 6.2 Implement local evaluation of `~/.warp/custom_model_routers/*.yaml` inside `crates/local_llm` (reusing `app/src/ai/custom_model_routers.rs`) to route prompts across local gateways and personal cloud models by complexity or prompt rules.
+

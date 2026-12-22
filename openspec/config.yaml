@@ -1,0 +1,30 @@
+schema: spec-driven
+context: |
+  Warp open-source client repository (Rust workspace, 60+ crates).
+  Two front-ends share app/ and crates/ core:
+  - GUI desktop app: app/ (default OSS binary: warp-oss, app/src/bin/oss.rs)
+  - Headless TUI app: crates/warp_tui/ (default OSS binary: warp-tui, crates/warp_tui/src/bin/oss.rs)
+  Core AI/config crates: crates/ai/, crates/warp_core/, crates/warp_cli/, crates/warp_server_client/, crates/warp_multi_agent_client/.
+  Conventions:
+  - Write all OpenSpec artifacts (proposals, specs, designs, tasks) and Git commit messages in English.
+  - Use repository-local Git identity: aztack <[ph_EMAIL_2_ph]>.
+  Validation commands:
+  - openspec validate --all --strict
+  - cargo nextest run -p <package>
+  - cargo clippy -p <package> --all-targets --tests -- -D warnings
+  - ./script/format
+rules:
+  proposal:
+    - Write in English.
+    - Keep phased scope explicit (MVP vs follow-up phases).
+    - Reference real workspace crates and entry points.
+  specs:
+    - Write in English.
+    - Use MUST or SHALL for every normative requirement.
+    - Every requirement must have at least one testable #### Scenario with WHEN/THEN.
+  design:
+    - Write in English.
+  tasks:
+    - Write in English.
+    - Group tasks by executable phase with concrete file paths and verification gates.
+
